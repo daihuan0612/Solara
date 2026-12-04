@@ -76,10 +76,11 @@ function isDeniedSourcePath(pathname) {
   // 按小写比对：Windows 文件系统大小写不敏感，/Server/db.js 照样落到 server/db.js
   const lower = String(pathname || '').toLowerCase();
   if (DENIED_FILES.has(lower)) return true;
-  return DENIED_PREFIXES.some(prefix => lower.startsWith(prefix));
+  // 不带尾斜杠的目录名同样拦：/data 归一化后是 "/data"，而黑名单写的是 "/data/"
+  return DENIED_PREFIXES.some(prefix => lower === prefix.replace(/\/$/, '') || lower.startsWith(prefix));
 }
 
-module.exports = function createAuthMiddleware(password) {
+module.exports = function createAuthMiddleware(password, secret, authEnabled) {
   return (req, res, next) => {
     const pathname = normalizePath(req.path);
 
@@ -87,13 +88,18 @@ module.exports = function createAuthMiddleware(password) {
       return res.status(404).type('text/plain').send('Not Found');
     }
 
-    // 未配置密码时，全部放行
-    if (typeof password !== 'string') return next();
+    // 开放模式：PASSWORD 与 AUTH_SECRET 都没配（只该出现在本地调试）
+    if (!authEnabled) return next();
+
+    // 启用了鉴权却拿不到签名密钥（AUTH_SECRET / data/session.key 都不可用）：配置出错的后果必须是"进不去"
+    if (typeof secret !== 'string' || secret.length < 32) {
+      return res.status(503).json({ error: 'auth_unavailable', message: 'Session secret unavailable' });
+    }
 
     if (isPublicPath(pathname)) return next();
 
     const cookieAuth = req.cookies && req.cookies[COOKIE_NAME];
-    if (verifyToken(cookieAuth, password)) return next();
+    if (verifyToken(cookieAuth, secret)) return next();
 
     // 验证失败：API 请求返回 401 JSON，杜绝返回 HTML 导致前端 JSON 解析崩溃
     if (pathname.startsWith('/proxy') || pathname.startsWith('/api/') || pathname.startsWith('/palette')) {

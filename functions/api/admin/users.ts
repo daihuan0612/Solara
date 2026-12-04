@@ -1,6 +1,6 @@
 import {
-  getSecret,
   getSessionUser,
+  getSigningSecret,
   hasD1,
   hashPassword,
   seedAdminIfEmpty,
@@ -14,9 +14,10 @@ function json(body: unknown, status = 200): Response {
 }
 
 async function requireAdmin(request: Request, env: any) {
-  const secret = getSecret(env);
-  if (!secret || !hasD1(env)) return null;
-  const user = await getSessionUser(request, secret);
+  if (!hasD1(env)) return null;
+  const secret = await getSigningSecret(env);
+  if (!secret) return null;
+  const user = await getSessionUser(request, env);
   if (!user || user.role !== "admin") return null;
   return user;
 }

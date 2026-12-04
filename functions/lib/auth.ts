@@ -2,16 +2,20 @@
 //
 // 设计要点：
 //  - 密码用 PBKDF2-HMAC-SHA256（10 万次迭代 + 每人独立随机盐）哈希，绝不存明文。
-//  - 会话用「无状态签名 Cookie」：payload.sig，sig = HMAC-SHA256(payload, AUTH_SECRET)。
-//    好处：中间件校验会话不需要查 D1，热路径（/proxy、/palette）零数据库开销。
-//    代价：管理员重置/删除某人后，该人已签发的旧 Cookie 要等自然过期（默认 7 天）或换设备才失效——
-//         家用规模可接受；需要「立即踢下线」再加会话版本号即可。
+//  - 会话用「签名 Cookie」：payload.sig，sig = HMAC-SHA256(payload, 会话密钥)。
+//    密钥优先取 AUTH_SECRET；**没配时不再退回 PASSWORD**（cookie 是「已知明文 + 单轮 HMAC」的样本，
+//    拿到自己那张就能离线爆破口令）——改为用 D1 里自动生成的 256 位随机密钥（app_meta.session_secret）。
+//  - Cookie 里的 role 只是快照；真正的 role 与「会话版本号 sess_ver」每次校验都回查 users 表
+//    （isolate 内缓存 60 秒）。降级 / 提升 / 删号 / 改密时 sess_ver+1 或整行消失，
+//    旧 Cookie 最迟 60 秒失效，不再需要等 7 天自然过期。
+//  - 没有 D1 时**不再**降级成「任意用户名 + 共享口令 = 管理员」：登录直接 500 db_unbound（失败安全）。
 //  - 用户数据（歌单/收藏）按 user_id 隔离，存在 *_store_v2 表；首个管理员播种时把旧的全局数据迁到管理员名下。
 
-export type SessionUser = { uid: number; name: string; role: string };
+export type SessionUser = { uid: number; name: string; role: string; ver: number };
 
 const SESSION_COOKIE = "session";
-const SESSION_TTL_SECONDS = 7 * 24 * 60 * 60; // 7 天
+const SESSION_TTL_SECONDS = 7 * 24 * 60 * 60; // cookie 最长 7 天；真正谁能用由 sess_ver 决定（见下）
+const USER_STATE_TTL_MS = 60 * 1000; // users 表 role/sess_ver 的 isolate 内缓存，最迟 1 分钟生效
 const PBKDF2_ITERATIONS = 100000;
 
 // ---------- 编码工具 ----------
@@ -107,7 +111,10 @@ export async function createSessionCookie(
   isHttps: boolean
 ): Promise<string> {
   const exp = Math.floor(Date.now() / 1000) + SESSION_TTL_SECONDS;
-  const payload = b64urlEncode(JSON.stringify({ uid: user.uid, name: user.name, role: user.role, exp }));
+  // ver = users.sess_ver 的快照：库里 +1 之后，这张 cookie 就对不上了（降级/改密即时生效）
+  const payload = b64urlEncode(
+    JSON.stringify({ uid: user.uid, name: user.name, role: user.role, ver: user.ver | 0, exp })
+  );
   const sig = await hmacSign(payload, secret);
   const value = `${payload}.${sig}`;
   const segments = [
@@ -140,8 +147,13 @@ export function parseCookies(request: Request): Record<string, string> {
   return cookies;
 }
 
-// 校验签名 Cookie，返回用户或 null（不查 D1）
-export async function getSessionUser(request: Request, secret: string): Promise<SessionUser | null> {
+// 校验签名 Cookie，并回查 users 表核对 role 与会话版本号；返回用户或 null。
+// 权限一律以库里的 role 为准（cookie 里的 role 只当快照，改过就不认）：
+// 降级 / 删号 / 改密后，旧 cookie 最迟 USER_STATE_TTL_MS（60 秒）内失效。
+export async function getSessionUser(request: Request, env: any): Promise<SessionUser | null> {
+  const secret = await getSigningSecret(env);
+  if (!secret) return null;
+  if (!hasD1(env)) return null; // 没有库就无法核对角色与版本号：宁可拒绝，也不信 cookie 里自报的身份
   const cookies = parseCookies(request);
   const raw = cookies[SESSION_COOKIE];
   if (!raw) return null;
@@ -151,32 +163,107 @@ export async function getSessionUser(request: Request, secret: string): Promise<
   const sig = raw.slice(dot + 1);
   const expected = await hmacSign(payload, secret);
   if (!timingSafeEqual(sig, expected)) return null;
+  let data: any;
   try {
-    const data = JSON.parse(b64urlDecode(payload));
-    if (typeof data.exp !== "number" || data.exp < Math.floor(Date.now() / 1000)) return null;
-    if (typeof data.uid !== "number" || typeof data.name !== "string") return null;
-    return { uid: data.uid, name: data.name, role: String(data.role || "user") };
+    data = JSON.parse(b64urlDecode(payload));
   } catch {
+    return null;
+  }
+  if (!data || typeof data.exp !== "number" || data.exp < Math.floor(Date.now() / 1000)) return null;
+  if (typeof data.uid !== "number" || typeof data.name !== "string") return null;
+  const state = await loadUserState(env, data.uid);
+  if (!state) return null; // 账号已被删除
+  // 升级前签发的老 cookie 没有 ver 字段，按 0 处理（users.sess_ver 默认也是 0），升级后不会把人踢下线
+  const cookieVer = typeof data.ver === "number" ? data.ver : 0;
+  if (cookieVer !== state.ver) return null;
+  return { uid: data.uid, name: data.name, role: state.role, ver: state.ver };
+}
+
+// 是否配置了任何形式的鉴权：AUTH_SECRET 或 PASSWORD 之一。
+// 两者都空 = 开放访问（只该出现在本地预览）；只配 PASSWORD **不再**等于「用口令当签名密钥」。
+export function hasAuthConfig(env: any): boolean {
+  const hasSecret = typeof env.AUTH_SECRET === "string" && env.AUTH_SECRET.length > 0;
+  const hasPassword = typeof env.PASSWORD === "string" && env.PASSWORD.length > 0;
+  return hasSecret || hasPassword;
+}
+
+let dbSecretCache: string | null = null;
+let warnedDbSecret = false;
+
+// 会话签名密钥。四种情况：
+//  1) 配了 AUTH_SECRET → 用它（推荐；换掉它 = 所有会话立即失效）。
+//  2) 没配 AUTH_SECRET、配了 PASSWORD → 用 D1 里自动生成的 256 位随机密钥（app_meta.session_secret）。
+//     绝不退回 PASSWORD：cookie 是「已知明文 + 单轮 HMAC」的样本，拿到自己那张就能离线爆破口令，
+//     等于把「口令 + 签名密钥」两层保障压成一层。INSERT OR IGNORE 保证多 isolate 并发也不会互相覆盖。
+//  3) 没配 AUTH_SECRET、也没有 D1 → null：不再签发/接受会话（登录侧回 500，失败安全）。
+//  4) AUTH_SECRET 与 PASSWORD 都没配 → null，调用方按「开放模式」处理。
+export async function getSigningSecret(env: any): Promise<string | null> {
+  if (typeof env.AUTH_SECRET === "string" && env.AUTH_SECRET.length > 0) return env.AUTH_SECRET;
+  if (!hasAuthConfig(env)) return null;
+  if (!hasD1(env)) return null;
+  if (dbSecretCache) return dbSecretCache;
+  try {
+    await env.DB.prepare("CREATE TABLE IF NOT EXISTS app_meta (k TEXT PRIMARY KEY, v TEXT)").run();
+    const generated = bytesToHex(crypto.getRandomValues(new Uint8Array(32)));
+    await env.DB.prepare("INSERT OR IGNORE INTO app_meta (k, v) VALUES ('session_secret', ?1)")
+      .bind(generated)
+      .run();
+    const row = await env.DB.prepare("SELECT v FROM app_meta WHERE k = 'session_secret'").first();
+    let value = row && typeof (row as any).v === "string" ? String((row as any).v) : "";
+    if (value.length < 32) {
+      // 库里是个空值 / 被截断的短值：直接覆盖成新的随机密钥（旧会话因此失效，属于修复损坏状态）。
+      // 不这样做的话会永远返回 null，全站都取不到签名密钥。
+      const regenerated = bytesToHex(crypto.getRandomValues(new Uint8Array(32)));
+      await env.DB.prepare("INSERT OR REPLACE INTO app_meta (k, v) VALUES ('session_secret', ?1)")
+        .bind(regenerated)
+        .run();
+      value = regenerated;
+      console.error("[auth] app_meta.session_secret 内容过短，已重新生成（旧会话全部失效）。");
+    }
+    dbSecretCache = value;
+    if (!warnedDbSecret) {
+      warnedDbSecret = true;
+      console.warn(
+        "[auth] 未配置 AUTH_SECRET：会话密钥已改用 D1 app_meta.session_secret 里自动生成的随机值（不再使用 PASSWORD）。建议在 Pages 后台单独配置一个高熵 AUTH_SECRET。"
+      );
+    }
+    return value;
+  } catch (err) {
+    console.error("[auth] 生成/读取会话密钥失败（D1 不可用？）：", err);
     return null;
   }
 }
 
-// AUTH_SECRET 缺省时退回 PASSWORD；两者都无 = 关闭鉴权（开放访问）
-export function getSecret(env: any): string | null {
-  if (typeof env.AUTH_SECRET === "string" && env.AUTH_SECRET.length > 0) return env.AUTH_SECRET;
-  if (typeof env.PASSWORD === "string" && env.PASSWORD.length > 0) {
-    if (!warnedPasswordFallback) {
-      warnedPasswordFallback = true;
-      console.warn(
-        "[auth] 未配置 AUTH_SECRET，正用 PASSWORD 作会话签名密钥：拿到会话 cookie 即可离线爆破出口令。建议单独配置一个高熵 AUTH_SECRET。"
-      );
-    }
-    return env.PASSWORD;
-  }
-  return null;
+// users 表里的「角色 + 会话版本」，按 uid 缓存 1 分钟（音频流请求量大的时候别每次都读库）。
+type CachedUserState = { role: string | null; ver: number; at: number };
+const userStateCache = new Map<number, CachedUserState>();
+
+// 管理员改角色 / 重置密码 / 删号之后立刻清缓存，让下一次请求就按新状态判（不必等 60 秒）
+export function invalidateUserState(uid: number): void {
+  userStateCache.delete(uid);
 }
 
-let warnedPasswordFallback = false;
+async function loadUserState(env: any, uid: number): Promise<{ role: string; ver: number } | null> {
+  const now = Date.now();
+  const hit = userStateCache.get(uid);
+  if (hit && now - hit.at < USER_STATE_TTL_MS) {
+    return hit.role === null ? null : { role: hit.role, ver: hit.ver };
+  }
+  try {
+    const row = await env.DB.prepare("SELECT role, sess_ver FROM users WHERE id = ?1").bind(uid).first();
+    if (!row) {
+      userStateCache.set(uid, { role: null, ver: -1, at: now });
+      return null;
+    }
+    const role = String((row as any).role || "user");
+    const ver = Number((row as any).sess_ver || 0);
+    userStateCache.set(uid, { role, ver, at: now });
+    return { role, ver };
+  } catch (err) {
+    console.error("[auth] 读取用户角色/会话版本失败：", err);
+    return null; // 读不到就拒绝，绝不放行
+  }
+}
 
 // 从未联网的一端生成随机口令（首次播种用，替代固定的 admin888）
 function randomPassword(bytes = 12): string {
@@ -192,11 +279,31 @@ export function hasD1(env: any): boolean {
 }
 
 // ---------- D1 表结构 ----------
+let sessionVersionColumnReady = false;
+
+// 老库补 sess_ver 列（新库建表时已带）。ALTER 的幂等性靠 try/catch：列已存在会报错，忽略即可。
+// 不能塞进上面的 batch：D1 的 batch 是原子的，一条失败会拖垮建表。
+async function ensureSessionVersionColumn(env: any): Promise<void> {
+  if (sessionVersionColumnReady) return;
+  try {
+    await env.DB.prepare("ALTER TABLE users ADD COLUMN sess_ver INTEGER NOT NULL DEFAULT 0").run();
+  } catch (err) {
+    // 只有「列已存在」是预期失败。D1 限流 / 网络抖动这类失败不能置就绪标志：
+    // 否则这个 isolate 内永远不再补列，后面的 SELECT sess_ver 一直报错 → 已登录用户全被拒。
+    const message = String((err as any)?.message || err);
+    if (!/duplicate column/i.test(message)) {
+      console.error("[auth] 补 sess_ver 列失败（下次请求会重试）：", message);
+      return;
+    }
+  }
+  sessionVersionColumnReady = true;
+}
+
 export async function ensureAuthSchema(env: any): Promise<void> {
   if (!hasD1(env)) return;
   await env.DB.batch([
     env.DB.prepare(
-      "CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT UNIQUE NOT NULL, salt TEXT NOT NULL, hash TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'user', created_at TEXT DEFAULT (datetime('now')))"
+      "CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT UNIQUE NOT NULL, salt TEXT NOT NULL, hash TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'user', sess_ver INTEGER NOT NULL DEFAULT 0, created_at TEXT DEFAULT (datetime('now')))"
     ),
     env.DB.prepare(
       "CREATE TABLE IF NOT EXISTS playback_store_v2 (user_id INTEGER NOT NULL, key TEXT NOT NULL, value TEXT, updated_at TEXT DEFAULT (datetime('now')), PRIMARY KEY (user_id, key))"
@@ -206,6 +313,7 @@ export async function ensureAuthSchema(env: any): Promise<void> {
     ),
     env.DB.prepare("CREATE TABLE IF NOT EXISTS app_meta (k TEXT PRIMARY KEY, v TEXT)"),
   ]);
+  await ensureSessionVersionColumn(env);
 }
 
 // 首次无用户时播种管理员，并把旧的全局数据迁到管理员名下（幂等）
@@ -266,10 +374,9 @@ export async function seedAdminIfEmpty(env: any): Promise<void> {
   }
 }
 
-// 从会话解析出 user_id：开放模式（无 secret）返回 0（共享/访客数据槽）
+// 从会话解析出 user_id：开放模式（AUTH_SECRET 与 PASSWORD 都没配）返回 0（共享/访客数据槽）
 export async function resolveUserId(request: Request, env: any): Promise<number> {
-  const secret = getSecret(env);
-  if (!secret) return 0;
-  const user = await getSessionUser(request, secret);
+  if (!hasAuthConfig(env)) return 0;
+  const user = await getSessionUser(request, env);
   return user ? user.uid : 0;
 }

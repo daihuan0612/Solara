@@ -1,4 +1,4 @@
-import { getSecret, getSessionUser } from "./lib/auth";
+import { getSessionUser, getSigningSecret, hasAuthConfig } from "./lib/auth";
 
 const PUBLIC_PATH_PATTERNS = [
   /^\/login(?:\/|$)/,
@@ -71,7 +71,8 @@ function isDeniedSourcePath(pathname: string): boolean {
   // 按小写比对：Windows 上 /Server/db.js 照样能落到 server/db.js，大小写不能当保护
   const lower = pathname.toLowerCase();
   if (DENIED_FILES.has(lower)) return true;
-  return DENIED_PREFIXES.some((prefix) => lower.startsWith(prefix));
+  // 不带尾斜杠的目录名同样拦：/data 归一化后是 "/data"，而黑名单写的是 "/data/"
+  return DENIED_PREFIXES.some((prefix) => lower === prefix.replace(/\/$/, "") || lower.startsWith(prefix));
 }
 
 // admin.html 是 .html（不在公开扩展名里），仍需登录；这里额外拦成「仅管理员」
@@ -100,7 +101,6 @@ let warnedOpenMode = false;
 export async function onRequest(context: any) {
   const { request } = context;
   const env = context.env;
-  const secret = getSecret(env);
 
   const url = new URL(request.url);
   const pathname = normalizePath(url.pathname);
@@ -110,8 +110,8 @@ export async function onRequest(context: any) {
     return new Response("Not Found", { status: 404, headers: { "Content-Type": "text/plain" } });
   }
 
-  // 未配置 AUTH_SECRET / PASSWORD → 开放访问（保留旧行为，方便本地/无鉴权部署）
-  if (!secret) {
+  // AUTH_SECRET 与 PASSWORD 都没配 → 开放访问（只该出现在本地 / 无鉴权部署）
+  if (!hasAuthConfig(env)) {
     if (!warnedOpenMode) {
       warnedOpenMode = true;
       console.warn(
@@ -125,7 +125,18 @@ export async function onRequest(context: any) {
     return context.next();
   }
 
-  const user = await getSessionUser(request, secret);
+  // 配了鉴权却拿不到签名密钥（没绑 D1 / D1 读密钥失败）→ 503。
+  // 这里绝不能 return next()：配置出错的后果必须是「进不去」，不是「不用登录」。
+  const secret = await getSigningSecret(env);
+  if (!secret) {
+    if (isApiPath(pathname)) return jsonError(503, "auth_unavailable");
+    return new Response("Auth unavailable：配置了登录但签名密钥取不到（检查 D1 绑定 / AUTH_SECRET）", {
+      status: 503,
+      headers: { "Content-Type": "text/plain; charset=utf-8" },
+    });
+  }
+
+  const user = await getSessionUser(request, env);
 
   if (!user) {
     if (isApiPath(pathname)) {

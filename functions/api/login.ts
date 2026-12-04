@@ -1,6 +1,7 @@
 import {
   createSessionCookie,
-  getSecret,
+  getSigningSecret,
+  hasAuthConfig,
   hasD1,
   seedAdminIfEmpty,
   verifyPassword,
@@ -67,14 +68,14 @@ export async function onRequestPost(context: any) {
   const { request, env } = context;
   const url = new URL(request.url);
   const isHttps = url.protocol === "https:";
-  const secret = getSecret(env);
+  const secret = await getSigningSecret(env);
 
   const body = await request.json().catch(() => ({}));
   const username = typeof body.username === "string" ? body.username.trim() : "";
   const password = typeof body.password === "string" ? body.password : "";
 
-  // 未启用鉴权（开放模式）
-  if (!secret) {
+  // 未启用鉴权（AUTH_SECRET 与 PASSWORD 都没配）：开放模式，直接放行
+  if (!secret && !hasAuthConfig(env)) {
     return json({ success: true, role: "user" });
   }
 
@@ -83,19 +84,14 @@ export async function onRequestPost(context: any) {
     return json({ success: false, error: "too_many_attempts" }, 429);
   }
 
-  // 无 D1 时退回「单总密码」兼容模式：任意用户名 + 正确 PASSWORD 即以管理员身份进入
+  // 配了鉴权却拿不到签名密钥 / 没有 D1：拒绝登录（失败安全）。
+  // 以前这里会退回「任意用户名 + 正确 PASSWORD 就是管理员」：D1 绑定一掉（变量名写错 / 换库），
+  // 系统不报错反而敞开 —— 知道共享口令的人随便填用户名就能进后台。
+  if (!secret) {
+    return json({ success: false, error: hasD1(env) ? "auth_unavailable" : "db_unbound" }, 500);
+  }
   if (!hasD1(env)) {
-    if (typeof env.PASSWORD === "string" && password === env.PASSWORD) {
-      clearLoginFailures(bucket);
-      const cookie = await createSessionCookie(
-        { uid: 0, name: username || "admin", role: "admin" },
-        secret,
-        isHttps
-      );
-      return json({ success: true, role: "admin" }, 200, { "Set-Cookie": cookie });
-    }
-    noteLoginFailure(bucket);
-    return json({ success: false, error: "invalid_credentials" }, 401);
+    return json({ success: false, error: "db_unbound" }, 500);
   }
 
   // 多用户模式（D1）
@@ -106,7 +102,7 @@ export async function onRequestPost(context: any) {
   }
 
   const row = await env.DB.prepare(
-    "SELECT id, username, salt, hash, role FROM users WHERE username = ?1"
+    "SELECT id, username, salt, hash, role, sess_ver FROM users WHERE username = ?1"
   )
     .bind(username)
     .first();
@@ -125,7 +121,12 @@ export async function onRequestPost(context: any) {
   clearLoginFailures(bucket);
 
   const cookie = await createSessionCookie(
-    { uid: Number((row as any).id), name: String((row as any).username), role: String((row as any).role || "user") },
+    {
+      uid: Number((row as any).id),
+      name: String((row as any).username),
+      role: String((row as any).role || "user"),
+      ver: Number((row as any).sess_ver || 0),
+    },
     secret,
     isHttps
   );

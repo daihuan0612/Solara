@@ -1,28 +1,31 @@
-import { getSecret, getSessionUser } from "../lib/auth";
+import { getSessionUser, getSigningSecret, hasAuthConfig } from "../lib/auth";
+
+function json(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
 
 // 返回当前登录用户信息（供前端展示用户名 / 判断是否管理员）
 export async function onRequestGet(context: any) {
   const { request, env } = context;
-  const secret = getSecret(env);
 
+  // 开放模式：AUTH_SECRET 与 PASSWORD 都没配
+  if (!hasAuthConfig(env)) {
+    return json({ authenticated: false, open: true });
+  }
+
+  // 配了鉴权但签名密钥取不到（没绑 D1 等）：明确报配置错误，别让前端把它当成「没登录」
+  const secret = await getSigningSecret(env);
   if (!secret) {
-    // 开放模式：无鉴权
-    return new Response(JSON.stringify({ authenticated: false, open: true }), {
-      status: 200,
-      headers: { "Content-Type": "application/json" },
-    });
+    return json({ authenticated: false, error: "auth_unavailable" }, 503);
   }
 
-  const user = await getSessionUser(request, secret);
+  const user = await getSessionUser(request, env);
   if (!user) {
-    return new Response(JSON.stringify({ authenticated: false }), {
-      status: 401,
-      headers: { "Content-Type": "application/json" },
-    });
+    return json({ authenticated: false }, 401);
   }
 
-  return new Response(
-    JSON.stringify({ authenticated: true, username: user.name, role: user.role, uid: user.uid }),
-    { status: 200, headers: { "Content-Type": "application/json" } }
-  );
+  return json({ authenticated: true, username: user.name, role: user.role, uid: user.uid });
 }
