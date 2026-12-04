@@ -98,12 +98,41 @@ function jsonError(status: number, error: string): Response {
 // 开放模式只警告一次，避免每个请求刷日志
 let warnedOpenMode = false;
 
+// 防套壳（点击劫持）：登录页 / 管理页不该被别的站点 iframe 嵌进去。
+// X-Frame-Options 给老浏览器，frame-ancestors 给新浏览器；同源嵌入仍然允许。
+const FRAME_HEADERS: ReadonlyArray<readonly [string, string]> = [
+  ["X-Frame-Options", "SAMEORIGIN"],
+  ["Content-Security-Policy", "frame-ancestors 'self'"],
+];
+
+function withFrameHeaders(response: Response, pathname: string): Response {
+  // 音频流 / 调色板响应体大，重建 Response 没必要也有打断流的风险，跳过
+  if (pathname.startsWith("/proxy") || pathname.startsWith("/palette")) return response;
+  try {
+    const headers = new Headers(response.headers);
+    for (const [name, value] of FRAME_HEADERS) {
+      if (!headers.has(name)) headers.set(name, value);
+    }
+    return new Response(response.body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    });
+  } catch {
+    return response;
+  }
+}
+
 export async function onRequest(context: any) {
+  const pathname = normalizePath(new URL(context.request.url).pathname);
+  const response = await handleRequest(context, pathname);
+  return withFrameHeaders(response, pathname);
+}
+
+async function handleRequest(context: any, pathname: string): Promise<Response> {
   const { request } = context;
   const env = context.env;
-
   const url = new URL(request.url);
-  const pathname = normalizePath(url.pathname);
 
   // 源码/数据/配置先拦：即使是开放模式也不该把 server/*.js、cookie.txt 当静态文件发出去
   if (isDeniedSourcePath(pathname)) {
