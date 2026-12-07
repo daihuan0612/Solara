@@ -285,7 +285,7 @@ function analyzeImageColors(image: DecodedImage): AnalyzedColors {
     // 彩色封面根本走不到这里（它们的 average.s 远高于阈值），不会出现"全都变灰"。
     accent = {
       h: average.h,
-      s: clamp(Math.max(average.s, 0.12), 0.12, 0.24),
+      s: clamp(Math.max(average.s, 0.04), 0.04, 0.10),
       l: clamp(average.l, 0.42, 0.62),
     };
   }
@@ -302,7 +302,9 @@ function buildGradientStops(accent: HslColor): { light: PaletteStop; dark: Palet
   // 这样背景能融入封面(橙红封面→暖橙红底，不发灰、不惨白)，同时半透明的播放列表/歌词面板
   // 叠上后仍然够浅、文字清晰。灰度封面(回退分支)饱和度接近 0 → 中性浅灰底。
   const baseL = clamp(accent.l, 0.48, 0.76);
-  const lightSat = clamp(accent.s * 0.9 + 0.06, 0.12, 0.85);
+  // 饱和度保底 0.06（原来 0.12）：黑白封面的 accent.s 只有 0.04~0.10，被抬到 0.12 就够渲染成一层粉/棕，
+  // 于是"黑白封面配了一层有颜色的底"。彩色封面 s 都在 0.3 以上，不受影响。
+  const lightSat = clamp(accent.s * 0.9 + 0.06, 0.06, 0.85);
   const lightColors = [
     hslToHex({ h: hue, s: lightSat, l: clamp(baseL + 0.05, 0, 0.85) }),
     hslToHex({ h: hue, s: lightSat, l: baseL }),
@@ -311,7 +313,7 @@ function buildGradientStops(accent: HslColor): { light: PaletteStop; dark: Palet
 
   // 深色模式：同色相的深色底
   const darkL = clamp(accent.l, 0.12, 0.22);
-  const darkSat = clamp(accent.s * 0.7 + 0.05, 0.12, 0.7);
+  const darkSat = clamp(accent.s * 0.7 + 0.05, 0.06, 0.7);
   const darkColors = [
     hslToHex({ h: hue, s: darkSat, l: clamp(darkL + 0.03, 0, 1) }),
     hslToHex({ h: hue, s: darkSat, l: darkL }),

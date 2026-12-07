@@ -2813,10 +2813,12 @@ function buildPaletteFromRgb(r, g, b) {
     const cl = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
     // 背景 = 主色的有色中间调(色相/饱和跟随主色，明度夹在可读区间)，能融入封面又不压暗面板
     const baseL = cl(l, 0.48, 0.76);
-    const lightSat = cl(s * 0.9 + 0.06, 0.12, 0.85);
+    // 饱和度保底 0.06（原来 0.12）：黑白封面的 accent 只有 0.04~0.10，被抬到 0.12 就够渲染成一层粉/棕了，
+    // 于是"黑白封面配一层有颜色的底"—— 这才是用户看着不对的那层颜色。彩色封面的 s 都在 0.3 以上，不受这条影响。
+    const lightSat = cl(s * 0.9 + 0.06, 0.06, 0.85);
     const lg = [_hslToHex(h, lightSat, Math.min(baseL + 0.05, 0.85)), _hslToHex(h, lightSat, baseL), _hslToHex(h, lightSat, Math.max(baseL - 0.06, 0.32))];
     const darkL = cl(l, 0.12, 0.22);
-    const darkSat = cl(s * 0.7 + 0.05, 0.12, 0.7);
+    const darkSat = cl(s * 0.7 + 0.05, 0.06, 0.7);
     const dg = [_hslToHex(h, darkSat, darkL + 0.03), _hslToHex(h, darkSat, darkL), _hslToHex(h, darkSat, Math.max(darkL - 0.04, 0.06))];
     return {
         gradients: {
@@ -2830,21 +2832,22 @@ function buildPaletteFromRgb(r, g, b) {
         },
     };
 }
-// 从像素里挑"封面最主要的那种实际颜色"：有饱和度的像素按 12 个色相桶归类，取占比最大的色相桶；
-// 若封面基本无色(近黑白)，回退到全局量化众数(中性色)。返回 {r,g,b}
+// 从像素里挑"封面最主要的那种实际颜色"。
+// 色相桶 36 个（10°/桶）：12 桶（30°）会把"5° 的大红"和"25° 的橙"算进同一桶，桶内平均成 19°（实测《紫禁城》封面）；
+// 取权重最大的桶，再把峰值**左右各 1 桶合并**（合计仍 30°，保住抗小面积高饱和色的聚合强度，但锚点落在真峰值上）。
+// 近黑白封面（整图平均饱和度极低 且 有色像素占比也低）：用平均色相做低饱和冷暖底色 ——
+// 既不照着人脸肤色取色（黑白封面取脸跟封面毫无关系），也不回退成一片死灰（那等于没取色）。
 function pickAccentRgb(data) {
-    const QUANT = 32, HUE_BINS = 12, SAT_MIN = 0.18, L_MIN = 0.10, L_MAX = 0.92, MIN_FRAC = 0.05;
-    const overall = new Map();
+    const HUE_BINS = 36, BIN_MERGE = 1;
+    const SAT_MIN = 0.18, L_MIN = 0.10, L_MAX = 0.92, MIN_FRAC = 0.05;
+    const NEAR_MONO_AVG_SAT = 0.10, NEAR_MONO_MAX_FRAC = 0.30;
     const bins = Array.from({ length: HUE_BINS }, () => ({ weight: 0, count: 0, r: 0, g: 0, b: 0 }));
-    let total = 0, colorful = 0;
+    let total = 0, colorful = 0, sumR = 0, sumG = 0, sumB = 0;
     for (let i = 0; i < data.length; i += 4) {
         if (data[i + 3] <= 128) continue;
         const r = data[i], g = data[i + 1], b = data[i + 2];
         total++;
-        const key = (Math.round(r / QUANT) << 16) | (Math.round(g / QUANT) << 8) | Math.round(b / QUANT);
-        let bk = overall.get(key);
-        if (!bk) { bk = { count: 0, r: 0, g: 0, b: 0 }; overall.set(key, bk); }
-        bk.count++; bk.r += r; bk.g += g; bk.b += b;
+        sumR += r; sumG += g; sumB += b;
         const { h, s, l } = _rgbToHsl(r, g, b);
         if (s >= SAT_MIN && l >= L_MIN && l <= L_MAX) {
             const bi = Math.min(HUE_BINS - 1, Math.floor(h / (360 / HUE_BINS)));
@@ -2852,14 +2855,24 @@ function pickAccentRgb(data) {
         }
     }
     if (total === 0) return null;
-    if (colorful >= MIN_FRAC * total) {
-        let best = bins[0];
-        for (const bin of bins) if (bin.weight > best.weight) best = bin;
-        return { r: best.r / best.count, g: best.g / best.count, b: best.b / best.count };
+
+    const avg = _rgbToHsl(sumR / total, sumG / total, sumB / total);
+    const isNearMono = avg.s < NEAR_MONO_AVG_SAT && (colorful / total) < NEAR_MONO_MAX_FRAC;
+
+    if (colorful >= MIN_FRAC * total && !isNearMono) {
+        let peak = 0;
+        for (let i = 1; i < HUE_BINS; i++) if (bins[i].weight > bins[peak].weight) peak = i;
+        let mR = 0, mG = 0, mB = 0, mC = 0;
+        for (let off = -BIN_MERGE; off <= BIN_MERGE; off++) {
+            const bin = bins[(peak + off + HUE_BINS) % HUE_BINS];
+            if (!bin.count) continue;
+            mR += bin.r; mG += bin.g; mB += bin.b; mC += bin.count;
+        }
+        return { r: mR / mC, g: mG / mC, b: mB / mC };
     }
-    let dom = null;
-    for (const bk of overall.values()) if (!dom || bk.count > dom.count) dom = bk;
-    return { r: dom.r / dom.count, g: dom.g / dom.count, b: dom.b / dom.count };
+
+    const hex = _hslToHex(avg.h, Math.min(Math.max(avg.s, 0.04), 0.10), Math.min(Math.max(avg.l, 0.42), 0.62));
+    return { r: parseInt(hex.slice(1, 3), 16), g: parseInt(hex.slice(3, 5), 16), b: parseInt(hex.slice(5, 7), 16) };
 }
 
 // 本地取色逻辑：使用 Canvas API 从图片中提取颜色
