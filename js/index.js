@@ -6368,7 +6368,13 @@ function displaySearchResults(newItems, options = {}) {
         backBtn.className = "xima-back-btn";
         backBtn.type = "button";
         backBtn.innerHTML = '<i class="fas fa-arrow-left"></i> 返回专辑列表';
-        backBtn.addEventListener("click", () => exitXimaAlbumView());
+        backBtn.addEventListener("click", (event) => {
+            // 必须拦掉冒泡：document 上有个"点击 .search-area 外部就 hideSearchResults()"的监听，
+            // 而搜索结果面板不在 .search-area 里 ⇒ 不拦的话恢复出来的专辑列表会被同一次点击立刻隐藏，
+            // 用户看到的就是"点返回直接回首页"。
+            event.stopPropagation();
+            exitXimaAlbumView();
+        });
         backHeader.appendChild(backBtn);
 
         const info = document.createElement("div");
@@ -6584,16 +6590,25 @@ async function showXimaAlbumTracks(album) {
 
 // 退出喜马拉雅专辑视图，恢复搜索结果
 function exitXimaAlbumView() {
-    if (!state.ximaAlbumView || state.ximaBackResults.length === 0) return;
+    if (!state.ximaAlbumView) return;
 
-    state.searchResults = state.ximaBackResults;
+    const backup = Array.isArray(state.ximaBackResults) ? state.ximaBackResults : [];
     state.ximaAlbumView = null;
     state.ximaBackResults = [];
     state.renderedSearchCount = 0;
-    state.hasMoreResults = true;
 
-    displaySearchResults(state.searchResults, { reset: true });
-    showNotification("已返回专辑列表", "info");
+    if (backup.length > 0) {
+        state.searchResults = backup;
+        state.hasMoreResults = true;
+        displaySearchResults(state.searchResults, { reset: true });
+        showNotification("已返回专辑列表", "info");
+        return;
+    }
+
+    // 备份丢了（中途刷新 / 搜索结果被清过）就按当前关键词重搜一次，
+    // 不能直接 return —— 那样点了返回毫无反应，用户只能自己去点搜索。
+    showNotification("正在返回专辑列表...", "info");
+    performSearch();
 }
 
 function resolveSongId(song) {
