@@ -3135,6 +3135,26 @@ async function fetchPaletteData(imageUrl) {
         return cached;
     }
 
+    // ── 入口归一化（2026-12-08）：把"接口地址"换成"图片地址"再取色 ──────────
+    // API.getPicUrl() 对所有源统一返回 GD 的 JSON 接口（.../api.php?types=pic&id=...），
+    // 它返回的是 {"url":"https://p2.music.126.net/...jpg"}，不是图片本身。
+    // 以前这个接口地址被一路当作图片喂给 canvas ⇒ drawImage 拿到的不是图片 ⇒ 必然失败
+    // ⇒ 落到"URL 哈希算色"（用户看到网易源封面是红的、背景却是紫色）。
+    // 这里先解析出真实图片地址，再走同源 /proxy —— 网易 CDN 不给 CORS，直连读不到像素。
+    let paletteUrl = imageUrl;
+    if (typeof imageUrl === "string" && imageUrl.indexOf("types=pic") !== -1) {
+        try {
+            const picData = await API.fetchJson(imageUrl);
+            const realPic = picData && (picData.url || (Array.isArray(picData) && picData[0] && picData[0].url));
+            if (realPic) {
+                paletteUrl = typeof buildAudioProxyUrl === "function" ? buildAudioProxyUrl(realPic) : realPic;
+                console.log('🖼️ 封面接口已解析为真实图片地址:', paletteUrl);
+            }
+        } catch (picResolveError) {
+            console.warn('⚠️ 封面接口解析失败，仍按原地址尝试:', picResolveError);
+        }
+    }
+
     // 获取当前歌曲信息
     const currentSong = state.currentSong;
     const songSource = currentSong ? currentSong.source : '';
@@ -3148,7 +3168,7 @@ async function fetchPaletteData(imageUrl) {
 
     // ── 双通道取色 · 通道一：后端 /palette（优先）────────────────────────────
     try {
-        const backendPalette = await fetchBackendPalette(imageUrl);
+        const backendPalette = await fetchBackendPalette(paletteUrl);
         if (backendPalette) {
             console.log('✅ 后端取色成功，缓存调色板');
             paletteCache.set(imageUrl, backendPalette);
@@ -3163,7 +3183,7 @@ async function fetchPaletteData(imageUrl) {
     try {
         console.log('🔍 尝试本地取色');
         // 优先尝试本地取色，本地取色更可靠
-        const localPalette = await getLocalPalette(imageUrl);
+        const localPalette = await getLocalPalette(paletteUrl);
         if (localPalette) {
             console.log('✅ 本地取色成功，缓存调色板');
             paletteCache.set(imageUrl, localPalette);
