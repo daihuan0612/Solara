@@ -6592,6 +6592,7 @@ async function showXimaAlbumTracks(album) {
 function exitXimaAlbumView() {
     if (!state.ximaAlbumView) return;
 
+    const keyword = state.ximaAlbumView.keyword || state.searchKeyword;
     const backup = Array.isArray(state.ximaBackResults) ? state.ximaBackResults : [];
     state.ximaAlbumView = null;
     state.ximaBackResults = [];
@@ -6601,12 +6602,23 @@ function exitXimaAlbumView() {
         state.searchResults = backup;
         state.hasMoreResults = true;
         displaySearchResults(state.searchResults, { reset: true });
-        showNotification("已返回专辑列表", "info");
-        return;
+        // 自检：实测这条"恢复备份再渲染"的路径可能一条都挂不上去（容器被 reset 清空后
+        // 渲染没成功），用户看到的是空白列表。渲染不出来就退回重搜，别把列表留空。
+        const rendered = document.querySelectorAll("#searchResultsList .search-result-item").length;
+        if (rendered > 0) {
+            showNotification("已返回专辑列表", "info");
+            return;
+        }
+        debugLog(`[喜马拉雅] 恢复专辑列表渲染为空（备份 ${backup.length} 条），改为重新搜索`);
     }
 
-    // 备份丢了（中途刷新 / 搜索结果被清过）就按当前关键词重搜一次，
-    // 不能直接 return —— 那样点了返回毫无反应，用户只能自己去点搜索。
+    // 没有备份 / 渲染失败：按原关键词重搜一次，保证这个按钮永远有结果
+    if (keyword) {
+        state.searchKeyword = keyword;
+        if (dom.searchInput) {
+            dom.searchInput.value = keyword;
+        }
+    }
     showNotification("正在返回专辑列表...", "info");
     performSearch();
 }
