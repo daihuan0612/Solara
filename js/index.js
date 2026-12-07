@@ -2305,6 +2305,14 @@ bootstrapPersistentStorage();
     audio.addEventListener('seeking', updatePositionState);
     audio.addEventListener('seeked', updatePositionState);
 
+    // ===== iOS PWA 后台连续播放 =====
+    // 结论（2026-12-08 两轮圆桌评审后收敛）：**不再用"提前切歌"这一招**。
+    //   原因：切歌要先联网取下一首播放链接，后台该请求可能耗时数秒，而"剩 0.6s 就切"的窗口装不下，
+    //   歌照样会自然播完；再叠上 loop 保底还会把 currentTime 拨回 0、与判定互斥。
+    //   真正的抓手是**让这个 app 的音频会话始终活着**（iOS 的音频会话按 app 算），
+    //   这样 natural end 之后即使后台不允许"重新打开会话"，会话本身也没被关过。
+    //   具体见两处修复：播放成功后不再 stop 守卫；manageGuard 在"锁屏且正在播放"时保持守卫。
+
     audio.addEventListener('ended', () => {
         // 不要立即设置为paused，先尝试自动播放下一首
         updatePositionState();
@@ -8373,14 +8381,35 @@ async function playSong(song, options = {}) {
             //（实测同一首歌同一 Range：直连首包 68ms vs 代理 871ms，且代理路径十几秒才出声）。
             // http 直链保持原行为，仍由代理优先（混合内容/证书问题）。
             const directIsHttps = /^https:\/\//i.test(originalAudioUrl);
+
+            // iOS PWA 判定（音频候选顺序专用，就地算一次，避免跨作用域依赖）。
+            // 项目里 8099 行另有 isIOSPWA，但不在本作用域。
+            let isIOSPWAForAudio = false;
+            try {
+                const ua = navigator.userAgent || '';
+                const isIOS = /iPad|iPhone|iPod/.test(ua) ||
+                    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+                const isStandalone = window.navigator.standalone === true ||
+                    !!(window.matchMedia && window.matchMedia('(display-mode: standalone)').matches);
+                isIOSPWAForAudio = isIOS && isStandalone;
+            } catch (e) {
+                isIOSPWAForAudio = false;
+            }
             // 白名单外的域名 buildAudioProxyUrl 只会把 http 升级成 https，不保证能通；
             // 这里额外挂一个"真的走 /proxy"的候选，升级失败时还有路可走。
             const rawProxyUrl = originalAudioUrl
                 ? `/proxy?target=${encodeURIComponent(originalAudioUrl)}`
                 : "";
-            const orderedAudioUrls = directIsHttps
-                ? [preferredAudioUrl, originalAudioUrl, proxiedAudioUrl, rawProxyUrl]
-                : [proxiedAudioUrl, preferredAudioUrl, originalAudioUrl, rawProxyUrl];
+            const orderedAudioUrls = isIOSPWAForAudio
+                // iOS PWA：优先走同源 /proxy。
+                // 依据（2026-12-08）：a8c336c 之前旧逻辑是"https 页面上一律只给 /proxy 一条候选"，
+                // 那正是用户记忆里"能连续切歌"的形态；改成 https 直连优先后，后台切歌就停。
+                // 同源请求在后台明显比跨域稳（跨域要另建连接、后台可能被节流/挂起）。
+                // 代价是每首要过一层 Pages Functions，稍慢；但只在 iOS PWA 生效，桌面仍走直连。
+                ? [proxiedAudioUrl, preferredAudioUrl, originalAudioUrl, rawProxyUrl]
+                : (directIsHttps
+                    ? [preferredAudioUrl, originalAudioUrl, proxiedAudioUrl, rawProxyUrl]
+                    : [proxiedAudioUrl, preferredAudioUrl, originalAudioUrl, rawProxyUrl]);
             candidateAudioUrls = Array.from(new Set(orderedAudioUrls.filter(Boolean)));
 
             if (directIsHttps) {
@@ -8545,16 +8574,13 @@ async function playSong(song, options = {}) {
                 }, 100);
             }
 
-            // ⚡️⚡️ [核心修复 2] 延迟关闭守护进程 ⚡️⚡️
-            if (isIOSPWA && window.solaraAudioGuard) {
-                console.log('⏳ 守护进程将在 3 秒后退出...');
-                setTimeout(() => {
-                    if (!player.paused) {
-                        window.solaraAudioGuard.stop();
-                        console.log('🛑 守护进程安全退出');
-                    }
-                }, 3000);
-            }
+            // ⚠️ 这里原本有一段"播放成功后 3 秒停掉守护进程"的逻辑，已移除（2026-12-08）：
+            //   条件写反了 —— `if (!player.paused) stop()`，也就是"正在播"才停。
+            //   而守卫的意义恰恰是**在播放期间维持这个 app 的音频会话**（iOS 的音频会话是按 app 算的，
+            //   不是按单个 <audio> 元素算）。播起来就关掉它，"自然播完"那一刻会话无人看护，
+            //   WebKit 直接关闭会话、后台又不允许重新打开 —— 就是"切下一首就停"的成因。
+            //   实测反馈：真机 PWA 下能播但切歌即停；守护只在切歌间隙存活过。
+            // 守护现在常驻到：用户真正暂停/切换/出错为止（那些路径上仍有 stop，见下方 else 与 catch）。
 
             setTimeout(() => updateMediaMetadataForLockScreen(song), 500);
 
@@ -9396,7 +9422,10 @@ function hideNotification() {
             // 设置极低频率和增益 (人耳听不见，但硬件必须保持开启)
             oscillator.type = 'sine';
             oscillator.frequency.value = 1; // 1Hz 极低频
-            gainNode.gain.value = 0.000001; // 极低增益
+            gainNode.gain.value = 0.001; // 极低增益（2026-12-08 从 0.000001 改回 0.001）
+        // 依据：本文件 7822 那份老实现用的就是 0.001（后定义的那份把它改成 0.000001 并覆盖了老实现）。
+        // 0.000001 约 -120dB，输出几乎为零，系统侧看不出"有音频在播"，保活等于没开；
+        // 0.001 约 -60dB，极轻但确实存在。1Hz 属次声波，人耳听不到，也不会有声音。
             
             oscillator.connect(gainNode);
             gainNode.connect(audioCtx.destination);
@@ -9437,29 +9466,52 @@ function hideNotification() {
             clearInterval(guardInterval);
             guardInterval = null;
         }
-        
+
+        // 审查指出（2026-12-08）：原来只停振荡器与定时器，不 close AudioContext 也不置空，
+        // 于是 initGuard 里的 `if (audioCtx) return` 会挡住下次重启，音频上下文就一直悬着。
+        // 这里补上真正的释放。
+        if (audioCtx) {
+            try {
+                audioCtx.close();
+            } catch (error) {
+                console.error('🛡️ 关闭 AudioContext 失败:', error);
+            }
+            audioCtx = null;
+        }
+
         console.log('🛡️ 音频保活守卫已停止');
     }
     
     // 智能管理守卫状态
+    // ⚠️ 原逻辑写反了（2026-12-08 修）：
+        //   if (锁屏 && !有音乐在播) 启动守卫；else 停止守卫
+        //   ⇒ "锁屏 + 正在播"命中的是 else，等于最该保住会话的时刻反而把守卫停了。
+        // 正确姿势：**锁屏且正在播放**才是必须保活的时刻（iOS 在自然播完时会关闭 app 音频会话、
+        // 后台不允许重开；守卫在此期间维持会话）。锁屏但没有播放、以及前台，都可以停掉省电。
     function manageGuard() {
         const isLockScreen = document.visibilityState === 'hidden';
-        const hasActiveAudio = dom.audioPlayer && 
-                               dom.audioPlayer.src && 
-                               !dom.audioPlayer.paused;
-        
-        if (isLockScreen && !hasActiveAudio) {
-            // 锁屏且没有音乐播放时，启动守卫
+        // ⚠️ 取链/缓冲期间 audioPlayer.paused 为 true，**且首播时 src 可能还是空的**，
+        //    所以 pendingPlay 必须独立于 src 判定，否则首次播放切后台就会漏掉保活
+        //    （审查 medium：src 作为必要条件的写法在首次取链时失效）。
+        const hasActiveAudio = !!dom.audioPlayer &&
+                               ((dom.audioPlayer.src && !dom.audioPlayer.paused) ||
+                                state.pendingPlay === true);
+
+        if (isLockScreen && hasActiveAudio) {
             if (!audioCtx) {
-                console.log('🛡️ 锁屏无音乐，启动音频保活');
+                console.log('🛡️ 锁屏且正在播放，启动音频保活（维持音频会话）');
                 initGuard();
             }
-        } else {
-            // 有音乐播放或不在锁屏时，停止守卫
+        } else if (isLockScreen && !hasActiveAudio) {
             if (audioCtx) {
-                console.log('🛡️ 有音乐播放/非锁屏，停止音频保活');
+                console.log('🛡️ 锁屏但无音乐播放，停止音频保活（省电）');
                 stopGuard();
             }
+        } else if (!isLockScreen && audioCtx) {
+            // 回到前台：前台本来就能重新打开音频会话，保活没必要留着 ——
+            // 而且审查指出它不释放会泄漏（audioCtx 与 10 秒定时器一直悬着）。
+            console.log('🛡️ 回到前台，释放音频保活');
+            stopGuard();
         }
     }
 
@@ -9488,7 +9540,21 @@ function hideNotification() {
         });
         
         dom.audioPlayer.addEventListener('pause', () => {
-            setTimeout(manageGuard, 1000);
+            // 切歌时会先触发 pause（换源）。这时绝不能立刻判定"没在播放"就把保活关掉 ——
+            // 那一刻正是最需要维持音频会话的时刻。
+            // ⚠️ 不能用固定延迟硬赌（审查指出，high）：后台取链可能超过任何固定秒数，
+            //    那一秒检查时仍是 paused=true，守卫照样被关、会话照样丢。
+            // 正确做法：回调里检查是否仍在切歌/取链流程中，是就跳过。
+            setTimeout(() => {
+                // ⚠️ 用 pendingPlay（"点了播放但还没出声，在取地址/缓冲"）而不是 _isPlayingSong：
+                //    _isPlayingSong 是"正在播放"的语义，整个播放期间都为 true，
+                //    拿它判断会让用户手动暂停时也跳过 manageGuard，守卫永远停不掉（审查 medium）。
+                if (state.pendingPlay) {
+                    // 正在取链/缓冲：保持守卫，等播放流程自己决定（成功走 play，失败有 stop 路径）
+                    return;
+                }
+                manageGuard();
+            }, 5000);
         });
         
         dom.audioPlayer.addEventListener('ended', () => {
