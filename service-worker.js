@@ -12,7 +12,7 @@ const CACHE_NAMES = {
     // v27: 调试台加「复制全部」（含 user-select 修复与胶囊自适应）；GD 通道修复（直连降级可自动恢复、
     //      试音质改串行、网易音频 https 直链优先）—— 改静态资源必须抬版本号，否则 cacheFirst 会一直发旧副本
     // v26: 封面取色再调——主色改取"封面占比最大的那种实际颜色"(有色像素按色相加权取众数,近黑白才回退中性);背景恢复成"有色中间调"(融入封面,不发灰不惨白),强调色仍固定可读明度
-    shell: 'solara-shell-v29',    // 应用壳（CSS, JS, HTML）
+    shell: 'solara-shell-v30',    // 应用壳（CSS, JS, HTML）
     audio: 'solara-audio-v1',     // 缓存的音频
 };
 
@@ -26,7 +26,11 @@ const PRECACHE_URLS = [
     '/js/index.js',
 ];
 
-// 音频缓存不设上限（用户自行管理）
+// 音频缓存上限：以前这里写着"不设上限（用户自行管理）"——那时 CACHE_AUDIO 用
+// event.source 回复 MessageChannel（前端收不到），等于从来没真正写盘过，不设上限也没事。
+// 现在消息回通道已修（改用 event.ports[0]），缓存会真的落盘，必须给个上限，
+// 否则长期使用会无限占用用户磁盘。超出就按写入顺序淘汰最旧的。
+const AUDIO_CACHE_MAX = 100;
 
 // =============================================
 // INSTALL：预缓存应用壳
@@ -206,6 +210,25 @@ async function cacheAudioFetch(event) {
 // 接收主线程消息：缓存音频
 // =============================================
 self.addEventListener('message', async event => {
+    // 前端是用 MessageChannel 发消息的：postMessage(data, [channel.port2])。
+    // 这种消息必须用 event.ports[0] 回，event.source 会把回复发给页面 window，
+    // 而前端监听的是 channel.port1 —— 收不到，只能等满前端超时。
+    // 后果（实测）：每播一首歌前端先白等 5 秒（CHECK_AUDIO_CACHE 没回音），
+    // 而且 CACHE_AUDIO 永远"没成功"，音频缓存从来没生效过。
+    // 统一走 reply()：有 port 用 port，没有才退回 event.source。
+    const reply = (payload) => {
+        const port = event.ports && event.ports[0];
+        if (port) {
+            try {
+                port.postMessage(payload);
+                return;
+            } catch (e) { /* 端口已关，退回 source */ }
+        }
+        try {
+            if (event.source && event.source.postMessage) event.source.postMessage(payload);
+        } catch (e) { /* 页面已关，忽略 */ }
+    };
+
     if (event.data && event.data.type === 'CACHE_AUDIO') {
         const { songId, audioUrl } = event.data;
         try {
@@ -215,33 +238,48 @@ self.addEventListener('message', async event => {
                 const cacheKey = `/cached-audio/${songId}`;
                 await cache.put(cacheKey, response);
 
-                event.source.postMessage({ type: 'AUDIO_CACHED', songId, success: true });
+                // 上限淘汰：只数音频条目（同一个 cache 里还放着 /cached-cover/、/cached-lyric/），
+                // keys() 按写入顺序返回，先删最旧的。
+                try {
+                    const keys = await cache.keys();
+                    const audioKeys = keys.filter(k => k.url.includes('/cached-audio/'));
+                    if (audioKeys.length > AUDIO_CACHE_MAX) {
+                        const over = audioKeys.length - AUDIO_CACHE_MAX;
+                        for (let i = 0; i < over; i++) {
+                            await cache.delete(audioKeys[i]);
+                        }
+                    }
+                } catch (e) { /* 淘汰失败不影响本次缓存 */ }
+
+                reply({ type: 'AUDIO_CACHED', songId, success: true });
             } else {
-                event.source.postMessage({ type: 'AUDIO_CACHED', songId, success: false, reason: 'fetch_failed' });
+                reply({ type: 'AUDIO_CACHED', songId, success: false, reason: 'fetch_failed' });
             }
         } catch (e) {
-            event.source.postMessage({ type: 'AUDIO_CACHED', songId, success: false, reason: e.message });
+            reply({ type: 'AUDIO_CACHED', songId, success: false, reason: e.message });
         }
     }
 
     // 检查音频是否已缓存
     if (event.data && event.data.type === 'CHECK_AUDIO_CACHE') {
         const { songId } = event.data;
-        const cache = await caches.open(CACHE_NAMES.audio);
-        const cached = await cache.match(`/cached-audio/${songId}`);
-        event.source.postMessage({
-            type: 'AUDIO_CACHE_STATUS',
-            songId,
-            cached: !!cached
-        });
+        try {
+            const cache = await caches.open(CACHE_NAMES.audio);
+            const cached = await cache.match(`/cached-audio/${songId}`);
+            reply({ type: 'AUDIO_CACHE_STATUS', songId, cached: !!cached });
+        } catch (e) {
+            reply({ type: 'AUDIO_CACHE_STATUS', songId, cached: false });
+        }
     }
 
     // 删除缓存的音频
     if (event.data && event.data.type === 'DELETE_AUDIO_CACHE') {
         const { songId } = event.data;
-        const cache = await caches.open(CACHE_NAMES.audio);
-        await cache.delete(`/cached-audio/${songId}`);
-        event.source.postMessage({ type: 'AUDIO_CACHE_DELETED', songId });
+        try {
+            const cache = await caches.open(CACHE_NAMES.audio);
+            await cache.delete(`/cached-audio/${songId}`);
+        } catch (e) { /* 静默 */ }
+        reply({ type: 'AUDIO_CACHE_DELETED', songId });
     }
 
     // =============================================
@@ -255,12 +293,12 @@ self.addEventListener('message', async event => {
                 const cache = await caches.open(CACHE_NAMES.audio);
                 const cacheKey = `/cached-${tag}/${resourceId}`;
                 await cache.put(cacheKey, response);
-                event.source.postMessage({ type: 'RESOURCE_CACHED', resourceId, success: true });
+                reply({ type: 'RESOURCE_CACHED', resourceId, success: true });
             } else {
-                event.source.postMessage({ type: 'RESOURCE_CACHED', resourceId, success: false, reason: 'fetch_failed' });
+                reply({ type: 'RESOURCE_CACHED', resourceId, success: false, reason: 'fetch_failed' });
             }
         } catch (e) {
-            event.source.postMessage({ type: 'RESOURCE_CACHED', resourceId, success: false, reason: e.message });
+            reply({ type: 'RESOURCE_CACHED', resourceId, success: false, reason: e.message });
         }
     }
 
@@ -269,9 +307,9 @@ self.addEventListener('message', async event => {
         try {
             const cache = await caches.open(CACHE_NAMES.audio);
             const cached = await cache.match(`/cached-${tag}/${resourceId}`);
-            event.source.postMessage({ type: 'RESOURCE_CACHE_STATUS', resourceId, cached: !!cached });
+            reply({ type: 'RESOURCE_CACHE_STATUS', resourceId, cached: !!cached });
         } catch (e) {
-            event.source.postMessage({ type: 'RESOURCE_CACHE_STATUS', resourceId, cached: false });
+            reply({ type: 'RESOURCE_CACHE_STATUS', resourceId, cached: false });
         }
     }
 

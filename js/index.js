@@ -694,6 +694,31 @@ function preferHttpsUrl(url) {
     }
 }
 
+/**
+ * 音频专用：只要原来是 http 就升成 https，**不看页面协议**。
+ * 为什么单独开一个、不直接改 preferHttpsUrl：
+ *  - preferHttpsUrl 还被封面/取色链路复用（getPicUrl / palette），而酷我封面域名
+ *    img1.kwcdn.kuwo.cn 实测 https 不通（握手即失败），全局升级会把封面和取色一起弄坏；
+ *  - 音频这边升级对 http 页面同样无害（http 页面用 https 资源不构成混合内容），
+ *    而且这样本地 http 调试环境也能验证线上那条「https 直连优先」的分支。
+ * 升级后万一不通（酷狗部分 CDN 证书主机名不匹配），由候选循环自动退到 /proxy。
+ */
+function preferAudioHttpsUrl(url) {
+    if (!url || typeof url !== "string") return url;
+    try {
+        const parsedUrl = new URL(url, window.location.href);
+        if (parsedUrl.protocol === "http:") {
+            parsedUrl.protocol = "https:";
+        }
+        return parsedUrl.toString();
+    } catch (error) {
+        if (url.startsWith("http://")) {
+            return "https://" + url.substring("http://".length);
+        }
+        return url;
+    }
+}
+
 function toAbsoluteUrl(url) {
     if (!url) {
         return "";
@@ -753,12 +778,17 @@ function buildAudioProxyUrl(url) {
     }
 }
 
+// 顺序即默认优先级：normalizeSource() 用 [0] 兜底。
+// 2026-12-07 把酷我提到第一（用户同意）：网易走 GD 台，搜索实测 1.9~3.8s；
+// 酷我 0.27s、酷狗 0.57s。网易仍保留在下拉里，要听网易自己切即可。
 const SOURCE_OPTIONS = [
-    { value: "netease", label: "网易音乐" },
     { value: "kuwo", label: "酷我音乐" },
+    { value: "netease", label: "网易音乐" },
     { value: "kugou", label: "酷狗音乐" },
     { value: "xima", label: "喜马拉雅" }
 ];
+
+const SEARCH_SOURCE_STORAGE_KEY = "searchSource.v2";
 
 function normalizeSource(value) {
     const allowed = SOURCE_OPTIONS.map(option => option.value);
@@ -853,8 +883,21 @@ const savedVolume = (() => {
 })();
 
 const savedSearchSource = (() => {
-    const stored = safeGetLocalStorage("searchSource");
-    return normalizeSource(stored);
+    // 2026-12-07：默认源改为酷我（SOURCE_OPTIONS[0]）。
+    // 但**不覆盖**用户已有的源偏好：先读新键 .v2；没有就如实沿用旧键 "searchSource" 的值
+    // （老用户多半存的是 netease），并顺手迁移进 .v2；两者都没有才落到默认（酷我）。
+    // 这样「设为酷我优先」只影响没有偏好的人，老偏好仍可恢复、也能随时自己切回来。
+    const storedV2 = safeGetLocalStorage(SEARCH_SOURCE_STORAGE_KEY);
+    if (storedV2 != null && storedV2 !== "") {
+        return normalizeSource(storedV2);
+    }
+    const legacy = safeGetLocalStorage("searchSource");
+    if (legacy != null && legacy !== "") {
+        const migrated = normalizeSource(legacy);
+        safeSetLocalStorage(SEARCH_SOURCE_STORAGE_KEY, migrated, { skipRemote: true });
+        return migrated;
+    }
+    return normalizeSource(undefined);
 })();
 
 const LAST_SEARCH_STATE_STORAGE_KEY = "lastSearchState.v1";
@@ -1971,7 +2014,7 @@ function applyPersistentSnapshotFromRemote(data) {
 
     if (typeof data.searchSource === "string") {
         state.searchSource = normalizeSource(data.searchSource);
-        safeSetLocalStorage("searchSource", state.searchSource, { skipRemote: true });
+        safeSetLocalStorage(SEARCH_SOURCE_STORAGE_KEY, state.searchSource, { skipRemote: true });
         updateSourceLabel();
         buildSourceMenu();
     }
@@ -3523,7 +3566,7 @@ function restoreStateFromSnapshot(snapshot) {
     state.hasMoreResults = sanitized.hasMore;
     state.searchResults = cloneSearchResults(sanitized.results);
     lastSearchStateCache = { ...sanitized, results: cloneSearchResults(sanitized.results) };
-    safeSetLocalStorage("searchSource", state.searchSource);
+    safeSetLocalStorage(SEARCH_SOURCE_STORAGE_KEY, state.searchSource);
     updateSourceLabel();
     buildSourceMenu();
     return true;
@@ -4176,7 +4219,7 @@ function selectSearchSource(source) {
         return;
     }
     state.searchSource = normalized;
-    safeSetLocalStorage("searchSource", normalized);
+    safeSetLocalStorage(SEARCH_SOURCE_STORAGE_KEY, normalized);
     updateSourceLabel();
     buildSourceMenu();
     closeSourceMenu();
@@ -5733,7 +5776,7 @@ async function performSearch(isLiveSearch = false) {
 
     const source = normalizeSource(state.searchSource);
     state.searchSource = source;
-    safeSetLocalStorage("searchSource", source);
+    safeSetLocalStorage(SEARCH_SOURCE_STORAGE_KEY, source);
     updateSourceLabel();
     buildSourceMenu();
 
@@ -5844,7 +5887,7 @@ async function loadMoreResults() {
 
         const source = normalizeSource(state.searchSource);
         state.searchSource = source;
-        safeSetLocalStorage("searchSource", source);
+        safeSetLocalStorage(SEARCH_SOURCE_STORAGE_KEY, source);
         
         let results;
         results = await API.search(state.searchKeyword, source, 50, state.searchPage);
@@ -8118,17 +8161,23 @@ async function playSong(song, options = {}) {
         
         if (isYaohudSource) {
             proxiedAudioUrl = buildAudioProxyUrl(originalAudioUrl);
-            preferredAudioUrl = preferHttpsUrl(originalAudioUrl);
+            preferredAudioUrl = preferAudioHttpsUrl(originalAudioUrl);
 
-            const pageIsHttps = window.location.protocol === "https:";
             const originalIsHttp = /^http:\/\//i.test(originalAudioUrl);
 
-            if (pageIsHttps && originalIsHttp) {
-                // http 直链会被浏览器按混合内容拦掉；而盲目升级成 https 对部分酷狗 CDN 也不成立
-                // （实测 fs.youthandroid2.kugou.com 证书主机名不匹配，https 直接失败）。
-                // 所以直接走同源 /proxy（它会补上正确的 Referer，且本身就是 https）。
-                candidateAudioUrls = Array.from(new Set([proxiedAudioUrl].filter(Boolean)));
-                debugLog(`[播放] 妖狐源 http 直链（https 页面）：直接走同源代理，避免混合内容/证书问题`);
+            if (originalIsHttp) {
+                // 妖狐源给的常是 http 直链（如 http://car-er.kuwo.cn/...mp3）。
+                // 旧逻辑「页面是 https 就一律走同源 /proxy」代价太大：代理要多绕一趟 CF 函数
+                // （含鉴权回查 D1）再回源，实测首包 871ms、慢时十几秒才出声；
+                // 而 https 升级直连实测 206 / 首包 68ms（快一个数量级）。
+                // 现在不论页面协议，统一「先试 https 升级直连，失败退代理」：
+                //  · 证书主机名不匹配的 CDN（酷狗部分）实测 71ms 就 error，立即落到下一候选
+                //  · https 页面上 http 候选会被混合内容拦掉，所以 http 原链只作为最后兜底
+                //  · 候选循环逐个试、每个 4s 上限、失败自动下一个
+                candidateAudioUrls = Array.from(
+                    new Set([preferredAudioUrl, proxiedAudioUrl, originalAudioUrl].filter(Boolean))
+                );
+                debugLog(`[播放] 妖狐源 http 直链：https 直连优先，失败退同源代理`);
             } else {
                 // 已经是 https 的直链（如 kw-er.kuwo.cn）：直连优先，代理兜底
                 candidateAudioUrls = Array.from(
@@ -8138,7 +8187,7 @@ async function playSong(song, options = {}) {
             }
         } else {
             proxiedAudioUrl = buildAudioProxyUrl(originalAudioUrl);
-            preferredAudioUrl = preferHttpsUrl(originalAudioUrl);
+            preferredAudioUrl = preferAudioHttpsUrl(originalAudioUrl);
 
             // https 直链优先、代理兜底：网易直链（m801.music.126.net）本身是 https，
             // 裸取就 200、不需要补 Referer，而经 /proxy 要多绕一趟 CF Worker
@@ -8192,7 +8241,10 @@ async function playSong(song, options = {}) {
                             resolved = true;
                             reject(new Error('音频加载超时'));
                         }
-                    }, 10000);
+                    // 单个候选的超时上限。正常直连首包 68ms（实测），4s 远够；
+                    // 只在"连接黑洞"（TCP 连不上、挂住不回）时才吃满这个上限，
+                    // 那种情况旧逻辑要等 10s 才换下一个候选。4s 保证最坏也能及时退到代理。
+                    }, 4000);
                     
                     const done = (event) => {
                         if(!resolved) {
@@ -8909,7 +8961,7 @@ async function downloadSong(song, quality = "320") {
 
         if (realUrl) {
             const proxiedAudioUrl = buildAudioProxyUrl(realUrl);
-            const preferredAudioUrl = preferHttpsUrl(realUrl);
+            const preferredAudioUrl = preferAudioHttpsUrl(realUrl);
 
             if (proxiedAudioUrl !== realUrl) {
                 debugLog(`下载链接已通过代理转换为 HTTPS: ${proxiedAudioUrl}`);
@@ -9358,11 +9410,16 @@ const AudioCache = {
 
     // 检查歌曲是否已缓存
     async isCached(songId) {
-        if (!this.swReg) return false;
+        if (!this.swReg || !this.swReg.active) return false;
         try {
             return new Promise((resolve) => {
                 const channel = new MessageChannel();
-                const timeout = setTimeout(() => resolve(false), 5000);
+                // 上限 1500ms 兜底：SW 正常回一次 Cache API 查询实测 5ms；
+                // 以前是 5000ms，而 SW 那边用 event.source 回 MessageChannel（前端收不到），
+                // 于是每播一首歌都白等满 5 秒才去取链 —— 这就是"点播放要等半天"的大头。
+                // SW 已改成用 event.ports[0] 回；这里留 1500ms 是给 SW 冷启动/低端设备留余量
+                // （不是 800ms：那对首次唤醒的 SW 偏紧，白白把缓存查询判成"未缓存"）。
+                const timeout = setTimeout(() => resolve(false), 1500);
                 channel.port1.onmessage = (e) => {
                     clearTimeout(timeout);
                     resolve(e.data.cached === true);
