@@ -72,21 +72,12 @@
     vertical-align: middle;
 }
 
-/* html 从来没有设过背景色：PWA(standalone) 下 100dvh 会比真实全屏矮一截，
-   露出来的那截就是 html 的默认白底 —— 就是用户看到的"PWA 下边一截白"。 */
-html {
-    background-color: #0f0f0f;
-    min-height: 100%;
-}
-
 body {
     font-family: var(--font-main);
     display: flex;
     justify-content: center;
     align-items: center;
-    /* 优先用 JS 实测的 --mobile-vh（index.html 的 fixMobileVH），它等于真实可视区高度；
-       没有它时再退回 100dvh。原来只写 100dvh，PWA 下会矮一截露出白底。 */
-    min-height: var(--mobile-vh, 100dvh);
+    min-height: 100dvh;
     margin: 0;
     padding: 20px;
     box-sizing: border-box;
