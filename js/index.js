@@ -324,9 +324,9 @@ function toggleMobileInlineLyrics() {
 
 const PLACEHOLDER_HTML = `<div class="placeholder"><i class="fas fa-music"></i></div>`;
 const paletteCache = new Map();
-const PALETTE_STORAGE_KEY = "paletteCache.v2";
+const PALETTE_STORAGE_KEY = "paletteCache.v3";
 // v1 里缓存过"酷我永远取色失败 → 默认紫蓝渐变"的错误结果，加载时直接丢弃
-const PALETTE_STORAGE_KEY_LEGACY = "paletteCache.v1";
+const PALETTE_STORAGE_KEY_LEGACY = "paletteCache.v2";
 let paletteAbortController = null;
 const BACKGROUND_TRANSITION_DURATION = 850;
 let backgroundTransitionTimer = null;
@@ -641,7 +641,7 @@ function loadStoredPalettes() {
     try {
         if (localStorage.getItem(PALETTE_STORAGE_KEY_LEGACY) !== null) {
             localStorage.removeItem(PALETTE_STORAGE_KEY_LEGACY);
-            console.log('🧹 已清理旧版调色板缓存（paletteCache.v1）');
+            console.log('🧹 已清理旧版调色板缓存（paletteCache.v2，取色算法升级后的旧结果）');
         }
     } catch (error) {
         console.warn('清理旧版调色板缓存失败', error);
