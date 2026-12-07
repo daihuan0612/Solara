@@ -3080,12 +3080,35 @@ async function resolveNeteaseCoverUrl(song) {
 // 后端取色通道：调用同源 /palette（Cloudflare Functions / 本地 server 均提供），
 // 服务端 JPEG 解码 + HSL 分桶算法，比前端 Canvas 更强也更省客户端算力。
 // 失败（404 无后端 / 415 PNG / 502 等）返回 null，交给本地 Canvas 兜底。
+const BACKEND_PALETTE_BLOCK_KEY = "paletteBackendBlockedUntil";
+function isBackendPaletteBlocked() {
+    try {
+        const until = Number(safeGetLocalStorage(BACKEND_PALETTE_BLOCK_KEY) || 0);
+        return Number.isFinite(until) && until > Date.now();
+    } catch (error) {
+        return false;
+    }
+}
+function blockBackendPalette(reason) {
+    // 线上 /palette 实测一直 401（同源 Functions 没部署/未授权），每次都先试一遍
+    // 等于白等一个网络往返，取色自然慢。失败一次就熔断 24h，直接走本地 Canvas。
+    try {
+        localStorage.setItem(BACKEND_PALETTE_BLOCK_KEY, String(Date.now() + 24 * 3600 * 1000));
+        debugLog(`[取色] 后端通道熔断 24h（${reason}）`);
+    } catch (error) {
+        // 存不进去就只影响本页，忽略
+    }
+}
 async function fetchBackendPalette(imageUrl) {
+    if (isBackendPaletteBlocked()) {
+        return null;
+    }
     try {
         const abs = new URL(imageUrl, location.origin).toString();
         const resp = await fetchWithTimeout(`/palette?image=${encodeURIComponent(abs)}`, {}, 12000);
         if (!resp.ok) {
             console.log(`🛰️ 后端取色不可用（HTTP ${resp.status}），改用本地 Canvas`);
+            blockBackendPalette(`HTTP ${resp.status}`);
             return null;
         }
         const data = await resp.json();
@@ -3199,6 +3222,41 @@ async function fetchPaletteData(imageUrl) {
     paletteCache.set(imageUrl, defaultPalette);
     persistPaletteCache();
     return defaultPalette;
+}
+
+// ── 预热：列表里的封面提前下载 + 调色板提前算好 ─────────────────────────
+// 为什么需要：点歌后才去"解析封面地址 → 下载封面(300~800ms) → 取色"，
+// 用户看到的是"歌都唱了好几秒，背景才变色"，跟播放不同步。
+// 这里在列表刚渲染完、浏览器空闲时，把前几首的封面先下载进 HTTP 缓存、调色板写进
+// paletteCache，点歌时 paletteCache 直接命中 ⇒ 立刻上色。
+// 只预热前 4 首、串行、空闲时跑，不抢首屏也不耗多少流量。
+const PRIME_COVER_LIMIT = 4;
+function primeCoverAndPalette(songs, limit = PRIME_COVER_LIMIT) {
+    if (!Array.isArray(songs) || songs.length === 0) return;
+    if (typeof API === "undefined" || typeof API.getPicUrl !== "function") return;
+    const queue = songs.slice(0, limit).filter((song) => song && (song.pic_id || song.id));
+    let index = 0;
+    const step = () => {
+        if (index >= queue.length) return;
+        const song = queue[index++];
+        let url = "";
+        try {
+            url = API.getPicUrl(song);
+        } catch (error) {
+            return step();
+        }
+        if (!url || paletteCache.has(url)) {
+            return step();
+        }
+        fetchPaletteData(url)
+            .then(() => setTimeout(step, 200))
+            .catch(() => setTimeout(step, 200));
+    };
+    if (typeof requestIdleCallback === "function") {
+        requestIdleCallback(step, { timeout: 3000 });
+    } else {
+        setTimeout(step, 1000);
+    }
 }
 
 async function updateDynamicBackground(imageUrl) {
@@ -6424,6 +6482,11 @@ function displaySearchResults(newItems, options = {}) {
     const totalRendered = state.renderedSearchCount;
     debugLog(`显示搜索结果: 新增 ${appendedCount} 个结果, 总计 ${totalRendered} 个, 加载更多按钮: ${state.hasMoreResults ? "显示" : "隐藏"}`);
     updateFavoriteIcons();
+    // 只在首次渲染（reset）预热：用户最可能马上点的就是列表最前面这几首。
+    // "加载更多"时不再预热 —— 否则每翻一页就多预热 4 首，累加下来既耗流量又预热了基本不会被点的歌。
+    if (reset) {
+        primeCoverAndPalette(itemsToAppend);
+    }
 }
 
 // 显示质量选择菜单

@@ -13,7 +13,13 @@ function createCorsHeaders(init?: Headers): Headers {
       }
     }
   }
-  if (!headers.has("Cache-Control")) {
+  const contentType = (headers.get("Content-Type") || "").toLowerCase();
+  if (contentType.startsWith("image/")) {
+    // 封面图强制长缓存：这里原来统一发 no-store，导致浏览器每次切歌都要把同一张
+    // 封面重新经 /proxy 回源下载（实测一次 300~800ms），取色只能排在它后面，
+    // 用户感知就是"取色慢"。封面 URL 带专辑 id、内容稳定，7 天缓存是安全的。
+    headers.set("Cache-Control", "public, max-age=604800, immutable");
+  } else if (!headers.has("Cache-Control")) {
     headers.set("Cache-Control", "no-store");
   }
   headers.set("Access-Control-Allow-Origin", "*");

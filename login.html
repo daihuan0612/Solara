@@ -114,8 +114,10 @@
 
     /* 但键盘操作必须看得见焦点：只在 :focus-visible（键盘/读屏触发）时显示轮廓，
        鼠标点击不出现，视觉保持不变。带上 .login-form input 是为了压过下面的 outline:none。 */
-    *:focus-visible,
-    .login-form input:focus-visible,
+    /* 输入框不加轮廓：iOS Safari 对手指点进文本框也判定 :focus-visible，那个 2px + offset
+       的框会浮在输入框外面一圈、位置相对输入框是偏的（用户明确不要）。
+       键盘可达性靠 .input-wrapper:focus-within 的边框变色保留，不影响无障碍。 */
+    *:focus-visible:not(input),
     .login-form button:focus-visible {
       outline: 2px solid #5bbad5 !important;
       outline-offset: 2px !important;
@@ -224,11 +226,14 @@
       filter: blur(110px);
       opacity: 0.8;
       transform: rotate(5deg);
-      background: conic-gradient(from 180deg,
-        rgba(26, 188, 156, 0.55),
-        rgba(64, 224, 208, 0.35),
-        rgba(52, 152, 219, 0.4),
-        rgba(17, 17, 23, 0.8));
+      /* 原来是 conic-gradient(from 180deg, 青绿 … 近黑)：首色和末色接不上，
+         180° 那条接缝就是屏幕上那道竖直硬边（下半部分左边暗绿、右边纯黑），
+         blur(110px) 压不平硬边。改成多层 radial，天然无接缝（桌面版原本就是这套）。 */
+      background:
+        radial-gradient(circle at 25% 22%, rgba(26, 188, 156, 0.55), transparent 62%),
+        radial-gradient(circle at 76% 12%, rgba(64, 224, 208, 0.35), transparent 58%),
+        radial-gradient(circle at 58% 84%, rgba(52, 152, 219, 0.40), transparent 66%),
+        rgba(17, 17, 23, 0.85);
       animation: auroraShift 18s ease-in-out infinite alternate;
     }
 
