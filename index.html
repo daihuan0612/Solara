@@ -599,9 +599,6 @@
     <div class="mobile-overlay-scrim" id="mobileOverlayScrim"></div>
 
     <audio id="audioPlayer" preload="metadata" playsinline controlsList="nodownload" type="audio/mpeg"></audio>
-<!-- 注意：不要再给这个 audio 加 loop。
-     2026-12-08 圆桌评审指出：loop 会把 currentTime 瞬间拨回 0，与"临近结尾主动切歌"的判定互斥，
-     且一旦后台 timeupdate 被节流，会表现为"永远卡在同一首"。保活方案已改为不依赖 loop。 -->
 
 <!-- 通知容器 -->
 <div id="notification" class="notification"></div>
