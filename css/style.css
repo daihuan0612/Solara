@@ -89,6 +89,13 @@ body {
     min-height: var(--mobile-vh, 100dvh);
     margin: 0;
     padding: 20px;
+    /* iOS 安全区（2026-12-08）：viewport-fit=cover + black-translucent 下，顶部状态栏与
+       底部 Home 指示条会盖住内容；只写 padding:20px 没给它们留位置，露出来的就是系统白底
+       —— 用户看到的"上下都有白条"。这里把安全区叠进 padding，露出的部分就是 body 的深色底。 */
+    padding-top: calc(20px + env(safe-area-inset-top, 0px));
+    padding-bottom: calc(20px + env(safe-area-inset-bottom, 0px));
+    padding-left: calc(20px + env(safe-area-inset-left, 0px));
+    padding-right: calc(20px + env(safe-area-inset-right, 0px));
     box-sizing: border-box;
     color: var(--text-color);
     transition: color 0.5s;

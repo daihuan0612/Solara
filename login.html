@@ -2,8 +2,17 @@
 <html lang="zh-CN" class="login-page-root">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
   <title>登录 - 小苹果Music</title>
+  <!-- PWA 身份（2026-12-08）：从登录页"添加到主屏幕"时，iOS 靠下面这几条判断要不要做成全屏 App。
+       缺了 apple-mobile-web-app-capable 就只会生成普通网页快捷方式 —— 点开走 Safari，
+       带地址栏和底部那排按钮，用户看到的就是"上下都有东西"。
+       图标名用 apple-mobile-web-app-title，与页面标题（含"登录 -"）分开，图标名才干净。 -->
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="小苹果Music">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="theme-color" content="#0a0a1a">
+  <link rel="manifest" href="/manifest.json">
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <link rel="icon" type="image/png" sizes="32x32" href="/favicon.png">
   <link rel="apple-touch-icon" sizes="180x180" href="/favicon.png">
