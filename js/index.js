@@ -7853,6 +7853,76 @@ async function tryPlayFromOtherSources(song, qualitiesToTry, budgetMs = 12000) {
     return null;
 }
 
+// 换源成功后，把"实际能播的那个源"写回这首歌本身（不只是角标显示）。
+// 原来只写 playedSource，entry.source / entry.id 仍是旧源的 —— 于是下次点同一首，
+// 还要先拿旧源的 id 去取一次链、白等一轮重试（用户原话："只要点这首歌就转圈，完全没必要"）。
+// 注意：getSongKey 是 `${source}:${id}`，改这两个字段会改 key，
+// 所以先用旧 key 把"同一首歌"的其它条目挑出来，再一起改，保证列表 / 收藏 / 搜索结果三处同步。
+function adoptFallbackSource(song, fallback) {
+    if (!song || !fallback || !fallback.source) return false;
+    const oldKey = getSongKey(song);
+    const matched = fallback.matched || {};
+    const source = fallback.source;
+
+    // 这些字段决定"下次拿什么去取链"：id 类给取链接口用，pic_id / searchKeyword 给封面和酷狗关键词用。
+    // 名字和歌手仍保留原条目的（匹配出来的常带 "(Live)" 之类后缀，显示用原来的更好）。
+    // 标识字段：resolveSongId 会按这个顺序挑一个当歌曲身份，换源时必须整体替换，
+    // 不能"只写新字段、旧字段留着" —— 否则 matched 只给 songId/hash 时，
+    // 旧源的 id 会残留，getSongKey 变成"新源:旧id"，下次取链拿旧 id 配新源必错。
+    const ID_FIELDS = ["id", "songId", "songid", "songmid", "mid", "hash", "sid", "rid", "trackId"];
+    const inherited = {};
+    [
+        ...ID_FIELDS,
+        "pic_id", "searchKeyword", "searchN"
+    ].forEach(field => {
+        const value = matched[field];
+        if (value !== undefined && value !== null && value !== "") {
+            inherited[field] = value;
+        }
+    });
+
+    // 新源一个标识都没给 ⇒ 无法确定新的身份，宁可保持原条目（下次再换一次即可），
+    // 也不能把 source 改了却没有配得上的 id。
+    if (!ID_FIELDS.some(field => inherited[field] !== undefined)) {
+        debugLog('[换源] 新源没给出任何可用标识，保持原条目不动');
+        return false;
+    }
+
+    const apply = entry => {
+        if (!entry || typeof entry !== "object") return;
+        // 先清旧标识，再用新源的覆盖（见上面 ID_FIELDS 的说明）
+        ID_FIELDS.forEach(field => { delete entry[field]; });
+        Object.assign(entry, inherited);
+        if (matched.pic_url) entry.pic_url = matched.pic_url;
+        // 专辑 / 时长只补空，不覆盖原有更准的信息
+        if (matched.album && !entry.album) entry.album = matched.album;
+        if (matched.duration && !entry.duration) entry.duration = matched.duration;
+        entry.source = source;
+        entry.playedSource = source;
+        entry.fallback = { ...matched, source };
+    };
+
+    apply(song);
+
+    const isSameSong = entry => {
+        if (!entry || entry === song || !oldKey) return false;
+        return getSongKey(entry) === oldKey;
+    };
+    // filter 先把同 key 的挑完（apply 会改 key），再逐个改
+    state.playlistSongs.filter(isSameSong).forEach(apply);
+    state.favoriteSongs.filter(isSameSong).forEach(apply);
+    state.searchResults.filter(isSameSong).forEach(apply);
+
+    // 落盘：下次打开还是新源，不用重新经历一遍"试旧源 → 失败 → 换源"
+    try {
+        savePlayerState({ skipRemote: true });
+        saveFavoriteState({ skipRemote: true });
+    } catch (error) {
+        debugLog(`[换源] 新源写回后落盘失败: ${error.message}`);
+    }
+    return true;
+}
+
 // 换源后刷新列表里这首歌的 [源] 标记（搜索/播放列表/收藏三处，按引用或歌曲 key 匹配）
 function refreshSongSourceBadges(song) {
     if (!song) return;
@@ -8022,26 +8092,29 @@ async function playSong(song, options = {}) {
                     if (!kgUnique.has(apiQ)) kgUnique.set(apiQ, q);
                 }
 
-                // 上游每次请求是"随机失败"（实测约 30%~50% 返回 code:404，与音质、间隔都无关），
-                // 所以按"轮转"顺序多试几轮，而不是在一个音质上连打 3 次 —— 碰到某个音质
-                // 持续不可用时能更快换到可用的那个。
-                // 总预算 8 秒（有换源兜底，不用在坏源上死磕太久）；
-                // 单次请求超时 = min(12s, 剩余预算)，避免一个卡死的请求吃掉全部预算。
+                // 上游有两种失败，日志里能分开看：
+                //   ① 随机失败（换个音质、隔几秒再试就能成功）—— 值得重试；
+                //   ② 这首歌在该源压根没资源（连续 404。实测"烟火里的尘埃"连打 3 次全 404，
+                //      而同一时刻酷我一次就成功）—— 再重试纯属浪费时间。
+                // 旧逻辑：预算 8s、轮 4 圈，不分哪种情况一律死磕，用户听到的就是"点了半天没声"。
+                // 现在：预算 3.5s、轮 2 圈，并且**连续 2 次取不到就直接换源**。
+                // 随机失败仍有机会（第 2 次），没资源的那种 1~2 秒就能让位给酷我。
                 const kgQualities = [...kgUnique.entries()];
                 const kgPlan = [];
-                for (let round = 0; round < 4; round++) {
+                for (let round = 0; round < 2; round++) {
                     for (const entry of kgQualities) kgPlan.push(entry);
                 }
-                const kgDeadline = Date.now() + 8000;
+                const kgDeadline = Date.now() + 3500;
+                let kgConsecutiveFails = 0;
 
                 for (let i = 0; i < kgPlan.length; i++) {
                     const remaining = kgDeadline - Date.now();
-                    if (remaining <= 1000) {
-                        debugLog('[播放] 酷狗取链已超时（8s），转换源兜底');
+                    if (remaining <= 800) {
+                        debugLog('[播放] 酷狗取链已超时（3.5s），转换源兜底');
                         break;
                     }
                     const [apiQ, userQ] = kgPlan[i];
-                    if (i === 2) showNotification('上游取链失败，正在重试…', 'warning');
+                    if (i === 1) showNotification('上游取链失败，正在重试…', 'warning');
                     try {
                         const result = await API_KUGOU.getSongUrlByKeyword(keyword, songIndex, apiQ, 1, Math.min(12000, remaining));
                         if (result && result.url) {
@@ -8050,8 +8123,16 @@ async function playSong(song, options = {}) {
                             debugLog(`[播放] 酷狗音乐API成功 (音质: ${userQ}/${apiQ}，第 ${i + 1} 次尝试)`);
                             break;
                         }
+                        kgConsecutiveFails++;
                     } catch (error) {
+                        kgConsecutiveFails++;
                         debugLog(`[播放] 酷狗音质 ${apiQ} 失败: ${error.message}`);
+                    }
+                    if (kgConsecutiveFails >= 2) {
+                        debugLog(`[播放] 酷狗连续 ${kgConsecutiveFails} 次取不到链接（大概率该源没这首歌），提前换源兜底`);
+                        // 到这一步才是真的不试了、交给换源，提示才对得上实际动作
+                        showNotification('该源取不到链接，正在换源…', 'warning');
+                        break;
                     }
                 }
             } else if (song.source === "xima") {
@@ -8122,16 +8203,11 @@ async function playSong(song, options = {}) {
                 if (fallback) {
                     audioData = fallback.data;
                     state.playedQuality = fallback.quality;
-                    song.playedSource = fallback.source;
-                    song.fallback = { ...fallback.matched };
-                    if (fallback.matched.pic_url) {
-                        song.pic_url = fallback.matched.pic_url;
-                    }
-                    if (fallback.matched.album && !song.album) {
-                        song.album = fallback.matched.album;
-                    }
-                    debugLog(`[换源] ${song.source} → ${fallback.source}（音质 ${fallback.quality}）`);
-                    showNotification(`${getSourceShortName(song.source)}取不到，已切到${getSourceShortName(fallback.source)}`, 'warning');
+                    // 先记住旧源名字 —— adoptFallbackSource 会把 song.source 改成新源
+                    const previousSourceName = getSourceShortName(song.source);
+                    adoptFallbackSource(song, fallback);
+                    debugLog(`[换源] ${previousSourceName} → ${getSourceShortName(fallback.source)}（音质 ${fallback.quality}）；已写回条目，下次直接走新源`);
+                    showNotification(`${previousSourceName}取不到，已切到${getSourceShortName(fallback.source)}`, 'warning');
                     refreshSongSourceBadges(song);
                 }
             }

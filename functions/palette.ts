@@ -179,11 +179,26 @@ function analyzeImageColors(image: DecodedImage): AnalyzedColors {
   //       它代表封面占比最大的"颜色"(如全橙红封面→橙红)，不会被角落一小块高饱和色带偏；
   //      ② 如果封面基本没颜色(近黑白)，再回退到全局量化众数(得到中性色)。
   const QUANT = 32;
-  const HUE_BINS = 12;
+  // 12 桶（30°/桶）会把"5° 的大红"和"25° 的橙"算进同一个桶，桶内平均后变成 19° 的橙红。
+  // 实测《紫禁城》封面（大红底 + 金屋顶）：旧算法算出 H=18.9°，与屏幕上的背景 18~19° 完全对上，
+  // 而封面真正的大红是 5~10°，所以"绛红变橙红"不是取错，是被桶宽度抹平了。
+  // 改 36 桶（10°/桶）：先精确定位峰值色相，再把峰值左右各 1 桶合并（合计仍是 30°），
+  // 既保留原设计"抗小面积高饱和色带偏"的聚合强度，又让锚点落在真正的峰值上。
+  const HUE_BINS = 36;
+  const BIN_MERGE_NEIGHBORS = 1;
   const SAT_MIN = 0.18;
   const L_MIN = 0.1;
   const L_MAX = 0.92;
   const COLORFUL_MIN_FRACTION = 0.05;
+  // 全图平均饱和度低于这个 ⇒ 这张封面基本是黑白/灰的，背景应当跟着走中性色。
+  // 要挡的是"黑白人像"：脸和手是全场唯一有饱和度的像素，占 7% 就能过 5% 的门槛，
+  // 于是背景变成照着人脸取色 —— 跟黑白的封面毫无关系（用户初衷是"让封面跟背景融为一体"，
+  // 所以"大部分区域没有颜色"时，中性灰才符合初衷）。
+  const NEAR_MONO_AVG_SAT = 0.1;
+  // 双保险：只看平均饱和度不够（大面积浅彩色的海报也会把平均值拉低）。
+  // 还要求"有饱和度的像素"占比也不高，才判成"整体黑白"。
+  // 实测差距很大：彩色封面《紫禁城》有色占比 97%，黑白人像《爱错》只有 7.2%。
+  const NEAR_MONO_MAX_COLORFUL = 0.3;
 
   const overall = new Map<number, { count: number; r: number; g: number; b: number }>();
   const bins = Array.from({ length: HUE_BINS }, () => ({ weight: 0, count: 0, r: 0, g: 0, b: 0 }));
@@ -237,23 +252,42 @@ function analyzeImageColors(image: DecodedImage): AnalyzedColors {
   const average = rgbToHsl(totalR / count, totalG / count, totalB / count);
 
   let accent: HslColor;
-  if (colorfulCount >= COLORFUL_MIN_FRACTION * count) {
-    let best = bins[0];
-    for (const bin of bins) {
-      if (bin.weight > best.weight) {
-        best = bin;
+  const colorfulFraction = colorfulCount / count;
+  const isNearMono = average.s < NEAR_MONO_AVG_SAT && colorfulFraction < NEAR_MONO_MAX_COLORFUL;
+  if (colorfulCount >= COLORFUL_MIN_FRACTION * count && !isNearMono) {
+    let peak = 0;
+    for (let i = 1; i < HUE_BINS; i++) {
+      if (bins[i].weight > bins[peak].weight) {
+        peak = i;
       }
     }
-    accent = rgbToHsl(best.r / best.count, best.g / best.count, best.b / best.count);
+    // 峰值桶 + 左右各 1 桶（环形取模），按像素数加权合并，得到这一色相族的平均色
+    let mergedR = 0;
+    let mergedG = 0;
+    let mergedB = 0;
+    let mergedCount = 0;
+    for (let offset = -BIN_MERGE_NEIGHBORS; offset <= BIN_MERGE_NEIGHBORS; offset++) {
+      const bin = bins[(peak + offset + HUE_BINS) % HUE_BINS];
+      if (!bin.count) {
+        continue;
+      }
+      mergedR += bin.r;
+      mergedG += bin.g;
+      mergedB += bin.b;
+      mergedCount += bin.count;
+    }
+    accent = rgbToHsl(mergedR / mergedCount, mergedG / mergedCount, mergedB / mergedCount);
   } else {
-    let dominant: { count: number; r: number; g: number; b: number } | null = null;
-    for (const bucket of overall.values()) {
-      if (!dominant || bucket.count > dominant.count) {
-        dominant = bucket;
-      }
-    }
-    const dom = dominant as { count: number; r: number; g: number; b: number };
-    accent = rgbToHsl(dom.r / dom.count, dom.g / dom.count, dom.b / dom.count);
+    // 近黑白封面：既要避开"照着脸取色"（旧算法在黑白人像上就是照着肤色走），
+    // 也不能一股脑变纯灰 —— 那观感就是"没取色"，用户以前踩过这个坑（"所有歌几乎都变成黑白风格"）。
+    // 折中：沿用全图平均色相（黑白照片本身也有冷暖倾向，实测《爱错》H=206° 偏冷），
+    // 饱和度压到低位，得到"跟着封面冷暖走的低饱和底色"，每张黑白片不一样。
+    // 彩色封面根本走不到这里（它们的 average.s 远高于阈值），不会出现"全都变灰"。
+    accent = {
+      h: average.h,
+      s: clamp(Math.max(average.s, 0.12), 0.12, 0.24),
+      l: clamp(average.l, 0.42, 0.62),
+    };
   }
 
   return {
