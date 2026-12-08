@@ -8122,11 +8122,12 @@ async function playSong(song, options = {}) {
         // 必须在这里（刚点完）就记下来，后面取链完再判就过期了。
         const playInitiatedByUser = isUserInitiatedPlay();
 
-        // 1. 启动守护 (关键：只要是 iOS PWA 就启动，不管是否锁屏，防止切歌间隙被杀)
-        if (isIOSPWA && window.solaraAudioGuard) {
-            window.solaraAudioGuard.start();
-            console.log('🛡️ 守护启动：保护切歌间隙');
-        }
+        // 1. 关于「播放前启动守护」—— 2026-12-08 真机后撤掉，原因很硬：
+        //   原版这句的意图是"保护切歌间隙"，但代价是**播放期间保活一直挂着**。
+        //   而真机读数证明：挂着的上下文一旦被 iOS 静默挂起（state 假装 running、时钟冻结），
+        //   会占住整个音频会话却不出声，<audio> 跟着没声（v61：running 时12.5 整首无声）。
+        //   ⇒ 播放期间让 <audio> 独占会话，保活只在"没在播放"的空档里由 manageGuard 拉起。
+        //   （切歌间隙只有几十毫秒，<audio> 自己的播放不会因此中断。）
 
         // 2. 抢占锁屏信息 (防止上一首结束后控件清空)
         updateMediaMetadataForLockScreen(song);
@@ -8804,7 +8805,16 @@ function handleAudioError(event) {
 
 function autoPlayNext() {
     console.log('🔄 触发自动连播...');
-    
+
+    // ⚡️ 2026-12-08 真机补：一首播完的瞬间，iOS 会把锁屏元数据清成「未在播放」，
+    // 而取下一首的直链还要几秒 —— 这几秒里控件就只剩个空壳（真机截图："控件没丢，但是没歌曲"）。
+    // 所以这里先用**当前这首**把元数据重新压上去，保住歌名与封面；
+    // 等下一首真的开始播，playSong 里会再覆盖成新歌。
+    try {
+        if (state.currentSong) updateMediaMetadataForLockScreen(state.currentSong);
+        if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'playing';
+    } catch (e) { /* 忽略 */ }
+
     // 强制重置播放锁，防止因为上一首结束时的状态错误导致无法切歌
     state._isPlayingSong = false;
     
@@ -9611,22 +9621,16 @@ function hideNotification() {
         // 少了它，每次 manageGuard 判到"正在播、不需要守卫"都会再走一遍 stopGuard，
         // 而下面会 audioCtx.close() —— 在 iOS 上关掉 AudioContext 会打断正在播放的音频，
         // 真机现象就是「播了一半突然自动暂停、按播放没反应、控件闪白，解锁后才恢复」。
-        // 补回来：已经全空就当作已停，直接返回。
+        // 补回来：已经全空就当作已停，直接返回（原版 `if (!isActive) return` 的等价物）。
         if (!audioCtx && !oscillator && !guardInterval) return;
 
-        // ⚠️ 圆桌 A1 / D1 / B2：停止守卫前必须确认「此刻没有音频在播」。
-        // close() 会连带打断同一进程里的 <audio>（真机报过「播到一半突然暂停、
-        // 按播放没反应、控件闪白，解锁才恢复」），而 manageGuard 在 ended/play/pause
-        // 上会被反复触发，判定恰好瞬时时为假就会误关。
-        // ⇒ 正在播或正在等播放时，拒绝真正关闭：只把增益降到 0 让它空转，
-        //    上下文和振荡器都留着，随时可以恢复。
-        const playingNow = !!dom.audioPlayer && !!dom.audioPlayer.src &&
-                           (!dom.audioPlayer.paused || state.pendingPlay === true);
-        if (playingNow) {
-            if (guardGain) { try { guardGain.gain.value = 0; } catch (e) { /* 忽略 */ } }
-            if (window.__pwaDiagMark) window.__pwaDiagMark('stopBlocked');
-            return;
-        }
+        // ⚠️ 2026-12-08 修正：v59 这里曾加过"正在播放就拒绝关闭"的拦截，
+        //   理由是"close 会打断 <audio>"。真机证明那个判断是错的：
+        //   真正拖累 <audio> 的是**留在那里但被系统静默挂起的上下文**（会话被它占着却不工作），
+        //   而播放中把保活彻底关掉，反而让 <audio> 独占总有会话、声音正常。
+        //   ⇒ 拦截已移除，恢复"能停就真停"。
+        //   （v57 那次"播一半自动暂停"的真凶后来查明是握手 setTimeout 跨歌残留，见 DN6。）
+        if (window.__pwaDiagMark) window.__pwaDiagMark('stopReal');
 
         if (oscillator) {
             try {
@@ -9671,25 +9675,29 @@ function hideNotification() {
         const hasActiveAudio = !!dom.audioPlayer && !!dom.audioPlayer.src &&
                                (!dom.audioPlayer.paused || state.pendingPlay === true);
 
-        // ⚠️ 2026-12-08 定调（真机两轮读数对照后的结论）：
-        //   锁屏期间**保活必须一直挂着**，不能因为"正在播"就退场。
-        //   原因：锁屏控件能活，靠的是"这个 app 有一个活动的音频会话"；
-        //   保活就是这个占位的东西。它一退场（audioCtx = null），会话结束，控件立刻消失
-        //   —— 真机现象「播完控制没了、解锁才回来」就是这一条。
-        // ⚠️ 2026-12-08 圆桌 D2 命中真机（v58 读数：退场 4 / 保活 none / 控件不在）：
-        //   **前台也不能把它收掉**。收掉之后用户再锁屏，initGuard 新建的 AudioContext
-        //   没有用户手势、一出生就是 suspended，占不住会话 ⇒ 控件又没了。
-        //   所以前台"空闲"只把增益降到 0 让它空转，上下文与振荡器全部保留。
+        // ⚠️ 2026-12-08 真机定论（v61 读数：保活 running 时12.5 振1，但整首没声，解锁才出声）：
+        //   AudioContext 与 <audio> **共用同一个音频会话**。保活一旦被 iOS 静默挂起
+        //   （state 仍写 running、时钟却冻结在十几秒），整个会话跟着失效 ⇒ <audio> 也没声。
+        //   这就是「常驻保活 = 全程无声」的真正原因，也解释了用户观察到的负相关：
+        //     保活不存在 → <audio> 独占会话 → 有声，但控件留不住
+        //     保活真在跑 → 有声 + 控件在
+        //     保活半死不活（被挂起）→ 会话失效 → 没声，控件也只剩空壳
+        //   ⇒ 结论：**播放期间保活必须彻底退场，把会话还给 <audio>**；
+        //      只在「没在播放」的空档里挂它，用来托住锁屏控件与 metadata。
+        if (hasActiveAudio) {
+            if (audioCtx) stopGuard();
+            return;
+        }
+
         if (isLockScreen) {
+            // 播完/暂停 且 锁屏：挂保活占位，让锁屏控件和歌名有东西托着
             initGuard();
-            // 之前可能被软停（增益 0），进锁屏要把档位放回去，否则"挂着但等于没挂"
             if (guardGain) { try { guardGain.gain.value = GUARD_GAINS[guardGainIndex]; } catch (e) { /* 忽略 */ } }
             return;
         }
-        // 前台：只调增益，不 close、不停振荡器。
-        if (audioCtx && guardGain && !hasActiveAudio) {
-            try { guardGain.gain.value = 0; } catch (e) { /* 忽略 */ }
-        }
+
+        // 前台且没在播：彻底收掉，不留半死的上下文拖累下一次播放
+        if (audioCtx) stopGuard();
     }
 
     // iOS 需要用户交互才能启动 AudioContext。
@@ -9852,10 +9860,10 @@ function hideNotification() {
             // 后台硬件重同步：试/成/败 —— 用来确认这招有没有真的被触发、有没有真的播起来
             '重同步 试' + (st.resyncTry || 0) + '/成' + (st.resyncOk || 0) + '/败' + (st.resyncFail || 0) + '\n' +
             // 握手 = 硬件通道强制握手；重建 = 上下文重建次数；退场 = 守卫真正收掉；
-            // 解静 = 静音起步后放开；拦停 = 因为在播而拒绝关闭守卫（这个数不为 0 说明拦住了误伤）
+            // 解静 = 静音起步后放开；实停 = 守卫被真正 close 的次数（播放中会退场，所以会涨）
             '握手 ' + (st.hwHandshake || 0) + ' · 重建 ' + (st.ctxStalled || 0) +
             ' · 退场 ' + (st.guardHandoff || 0) + ' · 解静 ' + (st.unmuted || 0) +
-            ' · 拦停 ' + (st.stopBlocked || 0) + '\n' +
+            ' · 实停 ' + (st.stopReal || 0) + '\n' +
             '锁屏 ' + st.hiddenCount + ' 次 / 解锁 ' + st.visibleCount + ' 次\n' +
             '视口 ' + window.innerHeight + '/' + document.documentElement.clientHeight +
             '/' + screen.height + '/' + (window.visualViewport ? Math.round(window.visualViewport.height) : 0) + '\n' +
