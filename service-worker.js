@@ -12,6 +12,16 @@ const CACHE_NAMES = {
     // v27: 调试台加「复制全部」（含 user-select 修复与胶囊自适应）；GD 通道修复（直连降级可自动恢复、
     //      试音质改串行、网易音频 https 直链优先）—— 改静态资源必须抬版本号，否则 cacheFirst 会一直发旧副本
     // v26: 封面取色再调——主色改取"封面占比最大的那种实际颜色"(有色像素按色相加权取众数,近黑白才回退中性);背景恢复成"有色中间调"(融入封面,不发灰不惨白),强调色仍固定可读明度
+    // v59: 圆桌（4 席全 revise，STOP）指出的两处**不依赖真机**的确定缺陷，先修掉再谈别的：
+    //      DN6 握手 setTimeout 没登记、切歌不清 ⇒ 上一首的定时器会在下一首播放途中把
+    //          muted 置回 true，真机表现就是「播着播着突然没声」。现改为登记进
+    //          state._hwJitterTimers，playSong 一进来就 clearHwJitterTimers()。
+    //      BN4 hasActiveAudio 的 `a && b || c` 语义含糊（pendingPlay 是全局的，会串歌），
+    //          改成显式括号：有 src 且（没暂停 或 正在等播放）。
+    //      A1/D1/B2 stopGuard 在播放期间仍会 close() 上下文 —— close 会连带打断同进程的
+    //          <audio>（真机「播一半自动暂停、按播放没反应、控件闪白、解锁恢复」）。
+    //          现改为：正在播/正在等播放时拒绝关闭，只把增益降到 0 空转，并记 stopBlocked。
+    //      面板加「拦停」计数：不为 0 就说明确实拦住了误伤。
     // v58: 保活改为「锁屏期间全程常驻」，并**不恢复原版的 3 秒退场**。
     //      真机对照（v57 读数：保活 none / 控件播完就消失 / ended 后没回来）证明：
     //      守卫一退场，ended 之后 manageGuard 想再拉起它时，新建的 AudioContext
@@ -66,7 +76,7 @@ const CACHE_NAMES = {
     //       默认 0.00001（只比原来高一档，不再一步跳 1000 倍）。
     //       面板双击换一档，面板底部显示当前档位 —— 省掉「改数字→部署→等 SW→再测」的来回。
     //       面板同时显示 ctxState / ctxTime / osc / muted / volume，一次看清是哪种无声。
-    shell: 'solara-shell-v58',    // 应用壳（CSS, JS, HTML）
+    shell: 'solara-shell-v59',    // 应用壳（CSS, JS, HTML）
     // v31: 酷狗取链预算 8s→3.5s、重试 4 圈→2 圈、连续 2 次取不到就提前换源
     // v32: 换源成功后把实际能播的源写回条目（source/id 一起换），下次点它不再先试旧源
     //      （实测 404 的歌要耗满 8s 才换源）+ SW 消息改走 event.ports[0]

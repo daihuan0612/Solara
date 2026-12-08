@@ -8083,6 +8083,19 @@ function refreshSongSourceBadges(song) {
 // iOS PWA 终极版 playSong (v7.4 Ghost Fix)
 // 修复：锁屏切歌有进度无声音、按钮卡死
 // ================================================
+
+// ⚡️ 硬件通道握手用的两个嵌套定时器，必须能登记、能清理（2026-12-08 圆桌 DN6）：
+// 原来它们是裸 setTimeout，不存句柄、切歌也不清 —— 快速切歌或 ended 自动切歌时，
+// 「上一首的定时器」会在下一首播放途中把 player.muted 置回 true，
+// 表现就是"播着播着突然没声音 / 像被暂停了一下"。这是能在代码里直接看出来的确定成因。
+state._hwJitterTimers = state._hwJitterTimers || [];
+function clearHwJitterTimers() {
+    const list = state._hwJitterTimers || [];
+    for (let i = 0; i < list.length; i++) {
+        try { clearTimeout(list[i]); } catch (e) { /* 忽略 */ }
+    }
+    list.length = 0;
+}
 async function playSong(song, options = {}) {
     const { autoplay = true, startTime = 0, preserveProgress = false } = options;
     
@@ -8097,7 +8110,10 @@ async function playSong(song, options = {}) {
     try {
         // 停止之前的监控
         stopCurrentTimeMonitor();
-        
+        // 上一首的握手定时器必须在这里全部作废（圆桌 DN6）：
+        // 否则它会在这一首播放途中把 muted 置回 true，听起来就是"突然没声"
+        clearHwJitterTimers();
+
         if (state._isPlayingSong) return false;
         state._isPlayingSong = true;
         state.currentSong = song;
@@ -8614,19 +8630,22 @@ async function playSong(song, options = {}) {
             }
 
             // ⚡️⚡️ [核心修复 1] 硬件通道强制握手 ⚡️⚡️
-            // 原版（d37780a）就有，窗口也是 50ms；这里只补了一个观测埋点。
+            // 原版（d37780a）就有，窗口也是 50ms；这里只补了观测埋点。
             // 作用：播稳之后再抖一次静音，逼 iOS 重新打开音频输出通道。
+            // ⚠️ 定时器必须登记（圆桌 DN6）：不登记的话，上一首的定时器会在下一首播放途中
+            //    把 muted 置回 true，造成"播着播着突然没声"。playSong 开头已统一清一次。
             if (isIOS) {
-                setTimeout(() => {
+                clearHwJitterTimers();
+                state._hwJitterTimers.push(setTimeout(() => {
                     if (!player.src || player.paused) return;
                     player.muted = true;
                     player.volume = safeVolume;
-                    setTimeout(() => {
+                    state._hwJitterTimers.push(setTimeout(() => {
                         player.muted = false;
                         if (window.__pwaDiagMark) window.__pwaDiagMark('hwHandshake');
                         console.log('🔊 硬件通道强制握手完成');
-                    }, 50);
-                }, 100);
+                    }, 50));
+                }, 100));
             }
 
             // ⚡️⚡️ 关于原版的「核心修复 2：播放成功后 3 秒停守卫」—— 这里**不恢复**，原因有据：
@@ -9581,6 +9600,20 @@ function hideNotification() {
         // 补回来：已经全空就当作已停，直接返回。
         if (!audioCtx && !oscillator && !guardInterval) return;
 
+        // ⚠️ 圆桌 A1 / D1 / B2：停止守卫前必须确认「此刻没有音频在播」。
+        // close() 会连带打断同一进程里的 <audio>（真机报过「播到一半突然暂停、
+        // 按播放没反应、控件闪白，解锁才恢复」），而 manageGuard 在 ended/play/pause
+        // 上会被反复触发，判定恰好瞬时时为假就会误关。
+        // ⇒ 正在播或正在等播放时，拒绝真正关闭：只把增益降到 0 让它空转，
+        //    上下文和振荡器都留着，随时可以恢复。
+        const playingNow = !!dom.audioPlayer && !!dom.audioPlayer.src &&
+                           (!dom.audioPlayer.paused || state.pendingPlay === true);
+        if (playingNow) {
+            if (guardGain) { try { guardGain.gain.value = 0; } catch (e) { /* 忽略 */ } }
+            if (window.__pwaDiagMark) window.__pwaDiagMark('stopBlocked');
+            return;
+        }
+
         if (oscillator) {
             try {
                 oscillator.stop();
@@ -9618,9 +9651,11 @@ function hideNotification() {
         const isLockScreen = document.visibilityState === 'hidden';
         // ⚠️ 取链/缓冲期间 audioPlayer.paused 为 true，**且首播时 src 可能还是空的**，
         // 所以 pendingPlay 必须独立于 src 判定，否则切歌那一下会被判成"没在播"
-        const hasActiveAudio = !!dom.audioPlayer &&
-                               ((dom.audioPlayer.src && !dom.audioPlayer.paused) ||
-                                state.pendingPlay === true);
+        // ⚠️ 圆桌 BN4：原来写成 `a && b || c`，靠运算符优先级碰巧对了，但语义含糊 ——
+        // pendingPlay 是全局的，可能在别的歌上为 true，判断就会失真。
+        // 显式写清：有 src 且没在暂停 = 正在播；或者这一轮正在等播放（pendingPlay）。
+        const hasActiveAudio = !!dom.audioPlayer && !!dom.audioPlayer.src &&
+                               (!dom.audioPlayer.paused || state.pendingPlay === true);
 
         // ⚠️ 2026-12-08 定调（真机两轮读数对照后的结论）：
         //   锁屏期间**保活必须一直挂着**，不能因为"正在播"就退场。
@@ -9780,9 +9815,11 @@ function hideNotification() {
             '（后' + (st.playBg || 0) + '/前' + (st.playFg || 0) + '）\n' +
             // 后台硬件重同步：试/成/败 —— 用来确认这招有没有真的被触发、有没有真的播起来
             '重同步 试' + (st.resyncTry || 0) + '/成' + (st.resyncOk || 0) + '/败' + (st.resyncFail || 0) + '\n' +
-            // 握手指硬件通道强制握手；重建指检测到上下文被 iOS 挂起后重建；交接指 3 秒后守卫退场
+            // 握手 = 硬件通道强制握手；重建 = 上下文重建次数；退场 = 守卫真正收掉；
+            // 解静 = 静音起步后放开；拦停 = 因为在播而拒绝关闭守卫（这个数不为 0 说明拦住了误伤）
             '握手 ' + (st.hwHandshake || 0) + ' · 重建 ' + (st.ctxStalled || 0) +
-            ' · 退场 ' + (st.guardHandoff || 0) + ' · 解静 ' + (st.unmuted || 0) + '\n' +
+            ' · 退场 ' + (st.guardHandoff || 0) + ' · 解静 ' + (st.unmuted || 0) +
+            ' · 拦停 ' + (st.stopBlocked || 0) + '\n' +
             '锁屏 ' + st.hiddenCount + ' 次 / 解锁 ' + st.visibleCount + ' 次\n' +
             '视口 ' + window.innerHeight + '/' + document.documentElement.clientHeight +
             '/' + screen.height + '/' + (window.visualViewport ? Math.round(window.visualViewport.height) : 0) + '\n' +
