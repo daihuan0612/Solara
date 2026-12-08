@@ -8761,9 +8761,52 @@ function autoPlayNext() {
     }
 
     if (typeof playNext === 'function') {
-        playNext();
+        // 后台自动切歌后强制做一次「硬件重同步」（2026-12-08 恢复旧方案）
+        // 依据：本文件 :5319 的注释留着记录 —— 这里原来有一招 pause()→currentTime+0.001→play()，
+        // 用意是强制 iOS 重新打开音频输出。它当年被删，是因为挂在 visibilitychange 上**无条件**执行，
+        // 切个标签页就"顿一下"。但真机实测现在的情况是：后台切过来的新歌**完全没声**（只有进度条），
+        // 这比"顿一下"严重得多 —— 所以只在后台切歌这一处恢复，前台路径完全不碰。
+        Promise.resolve(playNext()).then(() => {
+            if (document.visibilityState !== 'hidden') return;
+            if (window.__pwaDiagMark) window.__pwaDiagMark('resyncTry');
+            setTimeout(forceBackgroundAudioResync, 300);
+        }).catch((err) => {
+            console.warn('自动切歌失败:', err);
+        });
     }
     updatePlayPauseButton();
+}
+
+// 后台「硬件重同步」：iOS 在后台不给新起的音频流输出声音
+// （真机实测分界：锁屏前已在播的那首有声；播完自动切过来的那首只有进度、没声音）。
+// 这一招是项目里原本就有、后被移除的做法（见 :5319 注释），现在只在后台切歌后调用一次。
+// 代价是听感上会"顿一下"（pause→seek→play），换来的是新歌真的出声。
+function forceBackgroundAudioResync() {
+    const p = dom.audioPlayer;
+    if (!p || !p.src) return;
+    try {
+        if (p.paused) {
+            // 已经停着，说明是别的原因，直接试着播
+            p.play().catch(console.warn);
+            return;
+        }
+        const t = p.currentTime;
+        p.pause();
+        p.currentTime = t + 0.001;
+        const pr = p.play();
+        if (pr && typeof pr.then === 'function') {
+            pr.then(() => {
+                if (window.__pwaDiagMark) window.__pwaDiagMark('resyncOk');
+                // 重同步顺手确保不静音（某些路径会给 muted 留个 true）
+                if (p.muted) p.muted = false;
+            }).catch((err) => {
+                if (window.__pwaDiagMark) window.__pwaDiagMark('resyncFail');
+                console.warn('硬件重同步失败:', err);
+            });
+        }
+    } catch (err) {
+        console.warn('硬件重同步异常:', err);
+    }
 }
 
 // 修复：播放下一首 - 支持播放模式和统一播放列表
@@ -9684,6 +9727,8 @@ function hideNotification() {
             'ended ' + st.ended + ' · playing ' + st.playing + ' · 出错 ' + st.playError + '\n' +
             'play 调' + (st.playCalled || 0) + '/成' + (st.playResolved || 0) + '/拒' + (st.playRejected || 0) +
             '（后' + (st.playBg || 0) + '/前' + (st.playFg || 0) + '）\n' +
+            // 后台硬件重同步：试/成/败 —— 用来确认这招有没有真的被触发、有没有真的播起来
+            '重同步 试' + (st.resyncTry || 0) + '/成' + (st.resyncOk || 0) + '/败' + (st.resyncFail || 0) + '\n' +
             '锁屏 ' + st.hiddenCount + ' 次 / 解锁 ' + st.visibleCount + ' 次\n' +
             '视口 ' + window.innerHeight + '/' + document.documentElement.clientHeight +
             '/' + screen.height + '/' + (window.visualViewport ? Math.round(window.visualViewport.height) : 0) + '\n' +
