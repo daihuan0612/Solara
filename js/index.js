@@ -4080,13 +4080,57 @@ function stopCurrentTimeMonitor() {
     }
 }
 
+// 等浏览器报出音频时长，最多等 ms 毫秒；已经拿到就直接返回。
+// 用途：在"开声音"之前判断这条音频是不是 12 秒的 VIP 提示音 —— loadedmetadata 一般几十毫秒就来，
+// 网络慢的时候不能一直静着，所以必须有超时兜底（超时就照常出声，后面 loadedmetadata 仍会换源）。
+function waitForMetadataOrTimeout(player, ms) {
+    if (!player) return Promise.resolve();
+    if (player.readyState >= 1 && Number.isFinite(player.duration) && player.duration > 0) {
+        return Promise.resolve();
+    }
+    return new Promise(resolve => {
+        let settled = false;
+        let timer = null;
+        const finish = () => {
+            if (settled) return;
+            settled = true;
+            player.removeEventListener("loadedmetadata", finish);
+            if (timer) clearTimeout(timer);
+            resolve();
+        };
+        timer = setTimeout(finish, ms);
+        player.addEventListener("loadedmetadata", finish);
+    });
+}
+
 // 妖狐源（酷我/酷狗）对 VIP 专享曲目不报错，而是给一段固定的「开通 VIP」提示音：
 // 约 12 秒、进度条照走、按钮全正常，整首歌就是广告。用户实测"点好多歌都放这个"。
-// 判据 = 正在播的源是酷我/酷狗 + 时长落在这个区间。区间不能只卡上限：
-// 下限 8 秒是留给真音效/短提示的（3 秒的铃声不背这个锅），上限 20 秒卡住提示音在 12 秒附近。
+// 判据不再猜"提示音大约多少秒"，直接按用户口径：**正常歌曲没有低于一分钟的**，那种他也不听。
+// 所以凡是音乐源（酷我/酷狗/网易）拿到 ≤60 秒的音频，一律当异常处理 —— 12 秒的「开通 VIP」
+// 提示音、30 秒的试听片段都归这一类，不必去猜上游到底塞了什么。0 秒是元数据还没出来，不算。
 // 用**次数**而不是布尔：换源本身可能失败，失败要让下次播放还能再试，只封顶 2 次防死循环。
-const VIP_PREVIEW_MIN_SECONDS = 8;
-const VIP_PREVIEW_MAX_SECONDS = 20;
+const ABNORMAL_AUDIO_MAX_SECONDS = 60;
+const MUSIC_SOURCE_KEYS = ["kuwo", "kugou", "netease"];
+
+// 换源没成的时候必须把声音还回去：判定成立时我们把播放器静音并停住了，
+// 不恢复的话用户就对着一个"在播但没声"的播放器，比听到提示音还莫名其妙。
+function restoreSoundAfterFailedSwitch(message) {
+    state._vipPreviewDetected = false;
+    try {
+        if (dom.audioPlayer) {
+            dom.audioPlayer.muted = false;
+            // 判定成立的时候我们把播放器停住了，这里必须把它放回去 ——
+            // 只解静音不 play，用户看到的是"停住且没声"的播放器，比听到提示音还莫名其妙。
+            // play() 可能被浏览器自动播放策略挡回来，挡回来就算了，不要因此弹错。
+            if (dom.audioPlayer.paused) {
+                Promise.resolve(dom.audioPlayer.play()).catch(() => {});
+            }
+        }
+    } catch (error) {
+        debugLog(`[播放] 恢复声音失败: ${error.message}`);
+    }
+    if (message) showNotification(message, "warning");
+}
 // 换源在跑的时候不要再起第二个：loadedmetadata 可能重复触发，同一次只允一个流程。
 // token 用来作废"已经过期的那一轮"：这期间用户只要切过歌，在跑那一轮的结果就不许再写回。
 // pending 让"换源期间新触发的检测"不丢 —— 等这一轮收尾再按当时的实时时长补判一次。
@@ -4097,9 +4141,9 @@ let vipPreviewPending = false;
 async function handleVipPreviewIfNeeded(duration) {
     const song = state.currentSong;
     if (!song) return;
-    if (!(duration >= VIP_PREVIEW_MIN_SECONDS && duration <= VIP_PREVIEW_MAX_SECONDS)) return;
+    if (!(duration > 0 && duration <= ABNORMAL_AUDIO_MAX_SECONDS)) return;
     const activeSource = song.playedSource || song.source;
-    if (activeSource !== "kuwo" && activeSource !== "kugou") return;
+    if (!MUSIC_SOURCE_KEYS.includes(activeSource)) return;
 
     // 上一轮换源还没回来：把这一轮的令牌作废（它已经过期），并排队等收尾补判，
     // 否则用户切到另一首同样只有提示音的歌，那首歌就永远没人管了。
@@ -4119,14 +4163,28 @@ async function handleVipPreviewIfNeeded(duration) {
     vipPreviewInFlight = true;
     const token = ++vipPreviewToken;
     song.vipPreviewAttempts = (song.vipPreviewAttempts || 0) + 1;
+
+    // 判定成立的这一刻就把声音掐掉并停住。原来要等 playSong 里固定 100ms 后取消静音，
+    // 那 100ms 里广告已经念出"酷我音乐"了（用户实测："换源了，但它还是读了一点点那 12 秒"）。
+    // 置 _vipPreviewDetected 是为了让 playSong 那边的"要不要开声"知道这次不该开。
+    state._vipPreviewDetected = true;
+    try {
+        if (dom.audioPlayer) {
+            dom.audioPlayer.muted = true;
+            if (!dom.audioPlayer.paused) dom.audioPlayer.pause();
+        }
+    } catch (error) {
+        debugLog(`[播放] 掐断提示音失败（不影响换源）: ${error.message}`);
+    }
+
     // 换源没成（网络抖动 / 各源都没有）就把这次计数退回去 —— 否则两次失败就把这首歌锁死，
     // 跟"换源失败不锁定"的初衷相反。
     const refundAttempt = () => {
         song.vipPreviewAttempts = Math.max(0, (song.vipPreviewAttempts || 1) - 1);
     };
 
-    debugLog(`[播放] ${song.name} 只拿到 ${Math.round(duration)} 秒，疑似 VIP 提示音（第 ${song.vipPreviewAttempts} 次换源）`);
-    showNotification("这首歌那边只给了一段 VIP 提示音，正在换源", "warning");
+    debugLog(`[播放] ${song.name} 只有 ${Math.round(duration)} 秒，不像一首歌（第 ${song.vipPreviewAttempts} 次换源）`);
+    showNotification("这首歌那边给的不是完整版，正在换源", "warning");
 
     try {
         const fallback = await tryPlayFromOtherSources(song, ["320", "192", "128"], 10000);
@@ -4140,20 +4198,24 @@ async function handleVipPreviewIfNeeded(duration) {
         if (!fallback) {
             // 不写回、不锁定：下次点这首歌还会再试
             refundAttempt();
-            showNotification("换源也没找到能播的版本，换一首试试", "warning");
+            restoreSoundAfterFailedSwitch("换源也没找到能播的版本，换一首试试");
             return;
         }
         const previousSourceName = getSourceShortName(song.source);
         adoptFallbackSource(song, fallback);
         refreshSongSourceBadges(song);
-        debugLog(`[换源] VIP 提示音 → ${getSourceShortName(fallback.source)}（音质 ${fallback.quality}），已写回条目`);
-        showNotification(`${previousSourceName}只有提示音，已切到${getSourceShortName(fallback.source)}`, "warning");
+        debugLog(`[换源] 不是完整版 → ${getSourceShortName(fallback.source)}（音质 ${fallback.quality}），已写回条目`);
+        showNotification(`${previousSourceName}给的不是完整版，已切到${getSourceShortName(fallback.source)}`, "warning");
         // 新源是不是也短，交给新一次 loadedmetadata 再判（那时 vipPreviewAttempts 已经 +1）
         playSong(song, { autoplay: true });
     } catch (error) {
         refundAttempt();
-        debugLog(`[播放] VIP 提示音换源失败: ${error.message}`);
-        showNotification("换源失败了，换一首试试", "warning");
+        debugLog(`[播放] 短音频换源失败: ${error.message}`);
+        // 这期间用户可能已经切歌：那种情况下什么都别动 ——
+        // 一恢复就等于把人家新选的那首解开静音、还 play 起来，属实的抢播。
+        if (token === vipPreviewToken && state.currentSong === song) {
+            restoreSoundAfterFailedSwitch("换源失败了，换一首试试");
+        }
     } finally {
         vipPreviewInFlight = false;
         // 换源期间还有歌在排队 ⇒ 用此刻播放器的真实时长补判一次
@@ -4183,9 +4245,9 @@ function handleLoadedMetadata() {
         state.pendingSeekTime = null;
     }
 
-    // 时长落在提示音区间 = 上游塞的是 VIP 提示音 / 试听片段（只在酷我/酷狗源上判，
-    // 网易和喜马拉雅不动；区间与换源逻辑全在 handleVipPreviewIfNeeded 里）
-    if (duration >= VIP_PREVIEW_MIN_SECONDS && duration <= VIP_PREVIEW_MAX_SECONDS) {
+    // 时长 ≤60 秒 = 上游塞的不是正经一首歌（VIP 提示音 / 试听片段）。
+    // 具体按哪个源、怎么换源，全在 handleVipPreviewIfNeeded 里判（喜马拉雅等非音乐源它自己会跳过）。
+    if (duration > 0 && duration <= ABNORMAL_AUDIO_MAX_SECONDS) {
         handleVipPreviewIfNeeded(duration);
     }
 }
@@ -8221,6 +8283,9 @@ async function playSong(song, options = {}) {
         if (state._isPlayingSong) return false;
         state._isPlayingSong = true;
         state.currentSong = song;
+        // 每次播放都重置"这条不是完整版"的判断，否则上一首的结论会带到下一首，
+        // 让这一首明明正常却一直不开声音。
+        state._vipPreviewDetected = false;
         const player = dom.audioPlayer;
         // 这一次播放是用户点的，还是页面自己恢复的？手势只有几秒寿命，
         // 必须在这里（刚点完）就记下来，后面取链完再判就过期了。
@@ -8644,9 +8709,21 @@ async function playSong(song, options = {}) {
                 player.volume = safeVolume;
                 await player.play();
                 console.log('静音播放成功，准备取消静音');
-                // 短暂延迟后取消静音
-                await new Promise(r => setTimeout(r, 100));
-                player.muted = false;
+                // 妖狐源（酷我/酷狗）的音频可能是 12 秒「开通 VIP」提示音：等浏览器报出时长，
+                // 确认不是短音频再开声。原来固定 100ms 就取消静音，广告第一个字已经念出去了
+                //（用户实测："我看你及时换源了，但它还是读了一点点那 12 秒"）。
+                // 最多等 1.2 秒；网络慢就照常出声，后面的 loadedmetadata 判定照样会换源。
+                // 所有源统一等这一下：metadata 一般几十毫秒就到，到了就立即返回，不会真等满；
+                // 等不到就照常出声，后面的 loadedmetadata 判定照样会换源。
+                // 不能只给妖狐源长等待 —— 网易也会给 30 秒试听片段，同样要先确认再开声。
+                const waitMs = 1200;
+                await waitForMetadataOrTimeout(player, waitMs);
+                if (state._vipPreviewDetected) {
+                    // 判定为"不是一首完整的歌"：保持静音，交给 handleVipPreviewIfNeeded 换源
+                    console.log('检测到短音频（提示音/试听片段），保持静音等待换源');
+                } else {
+                    player.muted = false;
+                }
                 // 个别浏览器在"取消静音"这一步会把音频停下，兜一手
                 if (player.paused && !player.ended && playInitiatedByUser) {
                     armResumeOnGesture();
