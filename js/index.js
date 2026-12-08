@@ -9618,10 +9618,17 @@ function hideNotification() {
         //     a) 能自己发现"时钟冻结"并原地唤醒（见下面 guardInterval 的新逻辑）；
         //     b) 任何收尾都只 suspend()，**永不 close()**（见 stopGuard）。
         if (audioCtx) {
-            // 复用已有上下文时也要尝试唤醒 —— 它可能正被 suspend 着（stopGuard 挂起的）。
-            // 原来这里直接 return，导致"锁屏了、想用守卫，却叫不醒它"。
+            // 复用已有上下文时要做两件事：
+            //  ① 它可能正被 suspend 着（stopGuard 挂起的），要唤醒；
+            //  ② ⚡️ **把增益恢复到档位** —— 真机血的教训（v65 读数：`保活 running 时1.6 增益 0`）：
+            //     增益为 0 就等于没有任何声音输出，iOS 判定"该 app 没在播音频"，照样收走控件。
+            //     上下文活着 ≠ 会话被占住，**必须真的在出声**。
+            // 原来这里只 resume 就 return，等于"叫醒了一个哑巴"。
             if (audioCtx.state === 'suspended') {
                 audioCtx.resume().catch(() => { /* 无手势时可能失败，交给 guardInterval 重试 */ });
+            }
+            if (guardGain) {
+                try { guardGain.gain.value = GUARD_GAINS[guardGainIndex]; } catch (e) { /* 忽略 */ }
             }
             return;
         }
@@ -9714,16 +9721,16 @@ function hideNotification() {
         //   （v57 那次"播一半自动暂停"的真凶后来查明是握手 setTimeout 跨歌残留，见 DN6。）
         if (window.__pwaDiagMark) window.__pwaDiagMark('stopReal');
 
-        // ⚠️ 振荡器与定时器都**不停**：只挂起上下文。
-        //   停掉 oscillator 之后，上下文里就没有声源了，resume 回来也是空的；
-        //   guardInterval 还要留着做"冻结自愈"，它是唯一能发现上下文被静默挂起的东西。
+        // ⚠️ **不要在这里把增益归 0**。曾经加过（想更保险地"静音"），结果真机读数是
+        //   `保活 running 时1.6 增益 0` —— 上下文在跑、时钟在走，但零增益等于没有声音输出，
+        //   iOS 判定"该 app 没在播音频"，锁屏控件照样被收走。
+        //   挂起（suspend）本身就已经不出声了，不需要再手动归零；反过来，一旦归零，
+        //   下次 initGuard 复用这个上下文时若不恢复增益，它就永远是个哑巴。
         if (audioCtx && audioCtx.state === 'running') {
             try {
                 audioCtx.suspend().catch(() => { /* 忽略 */ });
             } catch (error) { /* 忽略 */ }
         }
-        // 增益归 0：挂起期间不留任何可听成分（1Hz 本身听不见，但保险）
-        if (guardGain) { try { guardGain.gain.value = 0; } catch (e) { /* 忽略 */ } }
 
         console.log('🛡️ 音频保活守卫已挂起（上下文与振荡器保留，可随时恢复）');
     }
