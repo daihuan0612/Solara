@@ -8629,21 +8629,13 @@ async function playSong(song, options = {}) {
                 }, 100);
             }
 
-            // ⚡️⚡️ [核心修复 2] 延迟关闭守护进程 ⚡️⚡️（2026-12-08 按原版 d37780a 恢复）
-            // 原逻辑：播起来 3 秒后把守卫停掉。看着像"写反"，其实是整体节奏的一环 ——
-            //   守卫负责的是**切歌那个空档**；歌一旦真播起来，<audio> 自己就占着音频会话，
-            //   守卫留着纯耗电；下一首切歌时 playSong 开头会再 start() 一次。
-            // ⚠️ 它曾经"坏了"的真正原因不是这个节奏，而是当时 stop 不 close 上下文，
-            //    导致 initGuard 被 `if(audioCtx) return` 挡住再也起不来（第二首起全程无声）。
-            //    现在 stopGuard 会 close + 置 null，节奏就重新成立了。
-            if (isIOSPWA && window.solaraAudioGuard) {
-                setTimeout(() => {
-                    if (!player.paused && dom.audioPlayer && !dom.audioPlayer.ended) {
-                        window.solaraAudioGuard.stop();
-                        if (window.__pwaDiagMark) window.__pwaDiagMark('guardHandoff');
-                    }
-                }, 3000);
-            }
+            // ⚡️⚡️ 关于原版的「核心修复 2：播放成功后 3 秒停守卫」—— 这里**不恢复**，原因有据：
+            //   真机对照（v57 读数：保活 none / 抖动后控件消失 / ended 后控件没回来）证明：
+            //   守卫一旦退场，等 ended 之后 manageGuard 再想把它拉起来时，
+            //   新建的 AudioContext 没有用户手势、一出生就是 suspended，占不住音频会话，
+            //   于是「播完控件还在」这个能力就没了。
+            //   而守卫常驻并不影响出声 —— 出声靠的是静音优先 + 硬件通道握手（都在上面）。
+            //   ⇒ 保活全程常驻，只在回前台且真正空闲时由 manageGuard 收掉。
 
             // 只在确实播起来时才补真封面，避免播放失败后锁屏显示一首没在放的歌
             if (!player.paused) setTimeout(() => updateMediaMetadataForLockScreen(song), 500);
@@ -9630,17 +9622,20 @@ function hideNotification() {
                                ((dom.audioPlayer.src && !dom.audioPlayer.paused) ||
                                 state.pendingPlay === true);
 
-        // ⚠️ 2026-12-08 回程：这里曾被 v47 改成「锁屏就保活（不管在不在播）」，
-        // 理由是"旧逻辑写反了"。但对照真机数据（保活启13/停0、重建 38、控制链路全乱）证明
-        // 那个"改法"是在错误的前提下越走越远 —— 原版 d37780a 的语义是：
-        //   锁屏且没在播 → 起守卫（切歌空档正是这个时刻：ended 后 1.5s 会走到这里）
-        //   其余 → 收守卫（播起来后 <audio> 自己占着会话，守卫没必要，且 playSong 3 秒后也会停它）
-        // 这次原样回到原版，不再自作聪明。
-        if (isLockScreen && !hasActiveAudio) {
-            if (!audioCtx) {
-                initGuard();
-            }
-        } else {
+        // ⚠️ 2026-12-08 定调（真机两轮读数对照后的结论）：
+        //   锁屏期间**保活必须一直挂着**，不能因为"正在播"就退场。
+        //   原因：锁屏控件能活，靠的是"这个 app 有一个活动的音频会话"；
+        //   保活就是这个占位的东西。它一退场（audioCtx = null），会话结束，控件立刻消失
+        //   —— 真机现象「播完控制没了、解锁才回来」就是这一条。
+        //   ⚠️ 之前那版"控件在但全程没声音"，不是因为保活常驻，而是因为当时还缺
+        //      「静音优先」和「硬件通道强制握手」（v55 才补齐）。现在三样齐了：
+        //      保活常驻（控件在）+ 静音起步 + 50ms 抖动（有声音），不冲突。
+        //   ⚠️ 也别再"每轮都重新 initGuard"—— initGuard 里有 `if (audioCtx) return`，
+        //      已存在就什么都不做，不会重复建。
+        if (isLockScreen) {
+            initGuard();
+        } else if (!hasActiveAudio) {
+            // 回到前台且确实闲着：这时不需要占位，收掉省电
             if (audioCtx) {
                 stopGuard();
             }
