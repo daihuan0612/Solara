@@ -8123,11 +8123,11 @@ async function playSong(song, options = {}) {
         const playInitiatedByUser = isUserInitiatedPlay();
 
         // 1. 关于「播放前启动守护」—— 2026-12-08 真机后撤掉，原因很硬：
-        //   原版这句的意图是"保护切歌间隙"，但代价是**播放期间保活一直挂着**。
+        //   原版那句的意图是"保护切歌间隙"，但代价是**播放期间保活一直挂着**。
         //   而真机读数证明：挂着的上下文一旦被 iOS 静默挂起（state 假装 running、时钟冻结），
         //   会占住整个音频会话却不出声，<audio> 跟着没声（v61：running 时12.5 整首无声）。
-        //   ⇒ 播放期间让 <audio> 独占会话，保活只在"没在播放"的空档里由 manageGuard 拉起。
-        //   （切歌间隙只有几十毫秒，<audio> 自己的播放不会因此中断。）
+        //   ⇒ 播放期间让 <audio> 独占会话。具体关掉保活的动作放在"暂停旧音频"之后
+        //     （见下面第 3 步），免得在上一首还在响的时候把它打断。
 
         // 2. 抢占锁屏信息 (防止上一首结束后控件清空)
         updateMediaMetadataForLockScreen(song);
@@ -8140,6 +8140,15 @@ async function playSong(song, options = {}) {
             player.pause();
             // 给一点缓冲时间让硬件释放
             await new Promise(r => setTimeout(r, 30));
+        }
+
+        // 3.5 ⚡️ 播放前把保活彻底关掉（2026-12-08 真机后加，不依赖 manageGuard 的事件驱动）：
+        //     用户实测"播放中保活还是 running" —— 只靠 play/pause 事件去收并不可靠
+        //     （事件可能被节流，判定也可能瞬时时为假）。
+        //     放在"暂停旧音频"之后，就不会打断上一首还在响的声音。
+        //     这样整个播放期间，音频会话由 <audio> 独占，它才可能真的出声。
+        if (isIOSPWA && window.solaraAudioGuard) {
+            window.solaraAudioGuard.stop();
         }
         
         // 显示加载提示，并让播放键立刻进入「加载中」——取链要好几秒，
@@ -9552,14 +9561,20 @@ function hideNotification() {
     
     // 初始化一个极低功耗的静音守护进程
     function initGuard() {
-        // 原版语义（d37780a）：**已有上下文就直接复用，绝不重建**。
-        // ⚠️ 2026-12-08 真机教训（我加的错）：这里曾写过「时钟停走 → close 重建」，
-        //    配合 guardInterval 每 5 秒判一次，真机读数直接爆出「重建 38」——
-        //    因为 suspended 状态下 currentTime 本来就不走，于是每轮都判成"被挂起"、每轮都重建；
-        //    而 iOS 对同一页面能创建的 AudioContext 数量有限制，反复重建会把整个音频会话搞坏，
-        //    最终连锁屏控件都被系统摘掉（真机现象：播完之后控件直接没了）。
-        //    ⇒ 重建这条路彻底删掉，回到原版：只复用，不重建。
-        //    "需要新建时一定新建得起来"由 stopGuard 的 close + 置 null 保证。
+        // 🛑🛑 2026-12-08 真机定论：**保活（AudioContext 振荡器）整体停用**，不再创建。
+        // 一路走下来的证据链：
+        //  ① v58 读数：`保活 none`（根本没有上下文），**但锁屏控件是在的** ——
+        //     说明控件靠的是 <audio> 的 MediaSession，不是 AudioContext。保活对"托住控件"没必要。
+        //  ② v61 读数：`保活 running 时12.5 振1`，整首却**没声音** ——
+        //     AudioContext 与 <audio> 共用音频会话，上下文被系统静默挂起后占着会话不工作，
+        //     <audio> 跟着失声。保活不但没帮忙，还把声音拖下水。
+        //  ③ v62 真机：切歌瞬间封面正常出现，**紧接着控件被清空** ——
+        //     `stopGuard()` 里的 audioCtx.close() 会让 iOS 判定"该 app 没有音频在播"，
+        //     当场清掉锁屏控件。保活在这里是**破坏**项。
+        // ⇒ 结论：保活的存在只带来两种坏结果（拖累声音 / 打掉控件），收益为零。
+        //   正确结构：播放时让 <audio> 独占会话；播完由 autoPlayNext 重写锁屏元数据保住控件。
+        //   下面这些代码保留着不删，是为了留档与将来万一要复活时有参照，但一律不执行。
+        if (true) return;   // 保活停用开关
         if (audioCtx) return;
         
         const AudioContext = window.AudioContext || window.webkitAudioContext;
