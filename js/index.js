@@ -9530,6 +9530,141 @@ function hideNotification() {
 })();
 
 // ================================================
+// 🩺 PWA 播放诊断埋点（2026-12-08 · 纯观测，不改业务逻辑）
+// 目的：真机定位「锁屏播完一首就停」断在哪一环。
+// 手法：只挂事件监听 + 自己数 1 秒 tick，**不碰播放与保活的任何代码**。
+// 读数：解锁后看屏幕左下角那块，把四行数字念出来即可。
+// 验证完成后把本段整段删除，不留痕迹。
+// ================================================
+(function initPlaybackDiagnostics() {
+    const isIOSLike = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+        (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+    if (!isIOSLike) return;
+
+    const KEY = 'al_diag_v1';
+    const st = {
+        guardStart: 0,    // 保活启动次数（1 秒采样，快速启停可能漏计，仅作参考）
+        guardStop: 0,     // 保活停止次数（同上）
+        guardOnTicks: 0,  // 保活处于活跃状态的采样秒数（这个口径不受采样盲区影响）
+        ticks: 0,         // 本模块自己的 1 秒心跳总数
+        hiddenTicks: 0,   // 本次锁屏期间累计的心跳数（核心证据：后台定时器还跑不跑）
+        ended: 0,         // audio 的 ended 是否触发
+        playing: 0,       // audio 真的开始出声的次数
+        playError: 0,     // audio 报错次数
+        waitCount: 0,     // waiting（缓冲/加载）次数
+        hiddenCount: 0,   // 进入后台次数
+        visibleCount: 0   // 回到前台次数
+    };
+
+    try {
+        const raw = localStorage.getItem(KEY);
+        if (raw) {
+            const o = JSON.parse(raw);
+            if (o && o.st) Object.assign(st, o.st);
+        }
+    } catch (e) {}
+
+    let saveAt = 0;
+    let guardOn = false;
+    function save(force) {
+        const now = Date.now();
+        if (!force && now - saveAt < 5000) return;
+        saveAt = now;
+        try { localStorage.setItem(KEY, JSON.stringify({ st: st, v: 1 })); } catch (e) {}
+    }
+
+    let panel = null;
+    let bodyEl = null;
+    let collapsed = false;
+
+    function render() {
+        if (!bodyEl) return;
+        if (collapsed) {
+            bodyEl.textContent = '诊断 ' + st.ticks + ' · 保活' + st.guardStart + ' · ended' + st.ended;
+            return;
+        }
+        bodyEl.textContent =
+            '保活 启' + st.guardStart + '/停' + st.guardStop + '（活跃 ' + st.guardOnTicks + ' 秒）\n' +
+            'tick ' + st.ticks + '（锁屏内 ' + st.hiddenTicks + '）\n' +
+            'ended ' + st.ended + ' · playing ' + st.playing + ' · 出错 ' + st.playError + '\n' +
+            '锁屏 ' + st.hiddenCount + ' 次 / 解锁 ' + st.visibleCount + ' 次';
+    }
+
+    function bump(name) {
+        st[name] = (st[name] || 0) + 1;
+        render();
+        save();
+    }
+
+    function boot() {
+        // 幂等：重复注入 / 缓存双加载时不许叠加监听与面板
+        if (window.__pwaDiagBooted || document.getElementById('pwa-diag')) return;
+        window.__pwaDiagBooted = true;
+
+        const audio = document.getElementById('audioPlayer');
+        if (audio) {
+            audio.addEventListener('ended', function () { bump('ended'); });
+            audio.addEventListener('playing', function () { bump('playing'); });
+            audio.addEventListener('error', function () { bump('playError'); });
+            audio.addEventListener('waiting', function () { bump('waitCount'); });
+        }
+
+        document.addEventListener('visibilitychange', function () {
+            if (document.visibilityState === 'hidden') {
+                st.hiddenCount += 1;
+                st.hiddenTicks = 0;           // 每次进后台重新计数
+            } else {
+                st.visibleCount += 1;
+            }
+            render();
+            save(true);
+        });
+
+        // 自己数心跳：锁屏期间这个数还在涨 = 后台定时器没被冻结
+        setInterval(function () {
+            st.ticks += 1;
+            if (document.visibilityState === 'hidden') st.hiddenTicks += 1;
+            // 顺带观测保活开关状态变化（只读 status，不调用 start/stop）
+            try {
+                var g = window.solaraAudioGuard;
+                var active = !!(g && typeof g.status === 'function' && g.status().isActive);
+                if (active) { st.guardOnTicks += 1; }
+                if (active && !guardOn) { st.guardStart += 1; }
+                if (!active && guardOn) { st.guardStop += 1; }
+                guardOn = active;
+            } catch (e) {}
+            render();
+            save();
+        }, 1000);
+
+        panel = document.createElement('div');
+        panel.id = 'pwa-diag';
+        panel.style.cssText =
+            'position:fixed;left:8px;bottom:120px;z-index:2147483646;' +
+            'font:11px/1.4 -apple-system,Menlo,monospace;color:#fff;' +
+            'background:rgba(0,0,0,0.62);padding:6px 8px;border-radius:8px;' +
+            'white-space:pre;max-width:64vw;overflow:hidden;' +
+            'border:1px solid rgba(255,255,255,0.18)';
+        bodyEl = document.createElement('div');
+        panel.appendChild(bodyEl);
+        panel.addEventListener('click', function () {
+            collapsed = !collapsed;
+            render();
+        });
+        document.body.appendChild(panel);
+        render();
+
+        window.__pwaDiag = st;
+    }
+
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', boot);
+    } else {
+        setTimeout(boot, 0);
+    }
+})();
+
+// ================================================
 // 📦 PWA: 注册 Service Worker
 // ================================================
 async function registerSW() {
