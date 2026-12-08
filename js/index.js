@@ -8097,14 +8097,6 @@ async function playSong(song, options = {}) {
     try {
         // 停止之前的监控
         stopCurrentTimeMonitor();
-
-        // ⚡️ 启动保活（2026-12-08 从最早实现 d37780a 恢复，原注释一字不改的语义）：
-        // 「关键：只要是 iOS PWA 就启动，不管是否锁屏，防止切歌间隙被杀」
-        // 之前只在 visibilitychange/锁屏时启动，于是"上一首刚播完、下一首还没起来"那个空档里
-        // 守卫是关着的 —— 而那正是 iOS 关掉音频会话的窗口。这里提前在每次播放前就把它举起来。
-        if (isIOSPWA && window.solaraAudioGuard && window.solaraAudioGuard.start) {
-            window.solaraAudioGuard.start();
-        }
         
         if (state._isPlayingSong) return false;
         state._isPlayingSong = true;
