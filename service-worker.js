@@ -12,12 +12,11 @@ const CACHE_NAMES = {
     // v27: 调试台加「复制全部」（含 user-select 修复与胶囊自适应）；GD 通道修复（直连降级可自动恢复、
     //      试音质改串行、网易音频 https 直链优先）—— 改静态资源必须抬版本号，否则 cacheFirst 会一直发旧副本
     // v26: 封面取色再调——主色改取"封面占比最大的那种实际颜色"(有色像素按色相加权取众数,近黑白才回退中性);背景恢复成"有色中间调"(融入封面,不发灰不惨白),强调色仍固定可读明度
-    // v47: 修保活三处致命逻辑（真机实测：保活启4/停0、play 调4/成4 却全程无声）：
-    //       ① manageGuard 判反了 —— 锁屏正放歌时反而 stopGuard，改为「锁屏就保活」；
-    //       ② initGuard 见 audioCtx 就 return，振荡器停过就永远起不来，改为能重建振荡器 + watchdog；
-    //       ③ 删掉「播放成功 3 秒后主动 stop 保活」，它会掐断音频会话。
-    //       另：play() 不再用静音兜底（静音不计活跃媒体、后台 muted 恢复被节流）
-    shell: 'solara-shell-v47',    // 应用壳（CSS, JS, HTML）
+    // v48: 白条第一种修法 —— 去掉 index.html 的 viewport-fit=cover（登录页没有它，
+    //       同一位置显示的是页面背景色；有它则页面伸进安全区、由 iOS 自己画白）。
+    //       html 背景改为 var(--bg-gradient) 跟随动态取色，安全区那条不再突兀；
+    //       .background-stage 还原 inset:0（100lvh 在无 cover 下会撑出滚动条）。
+    shell: 'solara-shell-v48',    // 应用壳（CSS, JS, HTML）
     // v31: 酷狗取链预算 8s→3.5s、重试 4 圈→2 圈、连续 2 次取不到就提前换源
     // v32: 换源成功后把实际能播的源写回条目（source/id 一起换），下次点它不再先试旧源
     //      （实测 404 的歌要耗满 8s 才换源）+ SW 消息改走 event.ports[0]

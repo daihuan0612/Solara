@@ -2,7 +2,11 @@
 <html lang="zh-CN">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <!-- 2026-12-08：这里原本带 viewport-fit=cover，正是底部白条的根因 ——
+         加了它页面会伸进 iOS 安全区，iOS 就在那块自己画（画成白），CSS 够不着；
+         登录页没加这个，所以同一位置显示的是页面背景色（黑）。
+         去掉它，页面改为自己避开安全区，那块由系统用页面背景色填充。 -->
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>小苹果Music</title>
     <meta name="apple-mobile-web-app-title" content="小苹果Music">
     <meta name="theme-color" content="#0a0a1a">
