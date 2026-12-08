@@ -8083,19 +8083,6 @@ function refreshSongSourceBadges(song) {
 // iOS PWA 终极版 playSong (v7.4 Ghost Fix)
 // 修复：锁屏切歌有进度无声音、按钮卡死
 // ================================================
-
-// ⚡️ 硬件通道握手用的两个嵌套定时器，必须能登记、能清理（2026-12-08 圆桌 DN6）：
-// 原来它们是裸 setTimeout，不存句柄、切歌也不清 —— 快速切歌或 ended 自动切歌时，
-// 「上一首的定时器」会在下一首播放途中把 player.muted 置回 true，
-// 表现就是"播着播着突然没声音 / 像被暂停了一下"。这是能在代码里直接看出来的确定成因。
-state._hwJitterTimers = state._hwJitterTimers || [];
-function clearHwJitterTimers() {
-    const list = state._hwJitterTimers || [];
-    for (let i = 0; i < list.length; i++) {
-        try { clearTimeout(list[i]); } catch (e) { /* 忽略 */ }
-    }
-    list.length = 0;
-}
 async function playSong(song, options = {}) {
     const { autoplay = true, startTime = 0, preserveProgress = false } = options;
     
@@ -8110,27 +8097,20 @@ async function playSong(song, options = {}) {
     try {
         // 停止之前的监控
         stopCurrentTimeMonitor();
-        // 上一首的握手定时器必须在这里全部作废（圆桌 DN6）：
-        // 否则它会在这一首播放途中把 muted 置回 true，听起来就是"突然没声"
-        clearHwJitterTimers();
-
+        
         if (state._isPlayingSong) return false;
         state._isPlayingSong = true;
         state.currentSong = song;
-        // ⚡️ 留一份"最后在放的那首"：ended 之后 state.currentSong 可能被清掉，
-        //    而锁屏元数据要在这时补写（iOS 会把控件清成"未在播放"），没这份就无从补起。
-        state._lastSongMeta = song;
         const player = dom.audioPlayer;
         // 这一次播放是用户点的，还是页面自己恢复的？手势只有几秒寿命，
         // 必须在这里（刚点完）就记下来，后面取链完再判就过期了。
         const playInitiatedByUser = isUserInitiatedPlay();
 
-        // 1. 关于「播放前启动守护」—— 2026-12-08 真机后撤掉，原因很硬：
-        //   原版那句的意图是"保护切歌间隙"，但代价是**播放期间保活一直挂着**。
-        //   而真机读数证明：挂着的上下文一旦被 iOS 静默挂起（state 假装 running、时钟冻结），
-        //   会占住整个音频会话却不出声，<audio> 跟着没声（v61：running 时12.5 整首无声）。
-        //   ⇒ 播放期间让 <audio> 独占会话。具体关掉保活的动作放在"暂停旧音频"之后
-        //     （见下面第 3 步），免得在上一首还在响的时候把它打断。
+        // 1. 启动守护 (关键：只要是 iOS PWA 就启动，不管是否锁屏，防止切歌间隙被杀)
+        if (isIOSPWA && window.solaraAudioGuard) {
+            window.solaraAudioGuard.start();
+            console.log('🛡️ 守护启动：保护切歌间隙');
+        }
 
         // 2. 抢占锁屏信息 (防止上一首结束后控件清空)
         updateMediaMetadataForLockScreen(song);
@@ -8144,19 +8124,6 @@ async function playSong(song, options = {}) {
             // 给一点缓冲时间让硬件释放
             await new Promise(r => setTimeout(r, 30));
         }
-
-        // 3.5 ⚡️ 播放前把保活彻底关掉（2026-12-08 真机后加，不依赖 manageGuard 的事件驱动）：
-        //     用户实测"播放中保活还是 running" —— 只靠 play/pause 事件去收并不可靠
-        //     （事件可能被节流，判定也可能瞬时时为假）。
-        //     放在"暂停旧音频"之后，就不会打断上一首还在响的声音。
-        //     这样整个播放期间，音频会话由 <audio> 独占，它才可能真的出声。
-        if (isIOSPWA && window.solaraAudioGuard) {
-            window.solaraAudioGuard.stop();
-        }
-
-        // ⚡️ 上一首 ended 时我们可能把元素切成了静音循环（用来顶住会话），
-        //    这里放下真音频前必须把 loop 关掉，否则整个歌会无限循环。
-        if (player.loop) player.loop = false;
         
         // 显示加载提示，并让播放键立刻进入「加载中」——取链要好几秒，
         // 这段时间按钮停在三角上会让人以为没点上，然后一直重复点。
@@ -8431,38 +8398,12 @@ async function playSong(song, options = {}) {
             const rawProxyUrl = originalAudioUrl
                 ? `/proxy?target=${encodeURIComponent(originalAudioUrl)}`
                 : "";
-
-            // ⚡️ iOS PWA 例外（2026-12-08 深扒历史提交后定论）：
-            // 独立安装的 iOS PWA 在锁屏/后台里，**跨域音频请求会被节流甚至挂起**。
-            // 证据链（三个提交前后对照，全部有原文可查）：
-            //   · a8c336c 之前，https 页面上的音频候选**只有 /proxy 一条**（同源），
-            //     那正是用户记忆里"能连续切歌"的版本；
-            //   · a8c336c 为了提速改成 https 直连优先后，后台切歌就停（跨域被挂起）；
-            //   · 5a6f328 把 iOS PWA 改回 /proxy 优先，用户实测又能连续切歌。
-            // 同源请求走页面自己的域，后台不吃跨域限制；代价是每首多绕一层 Pages Functions
-            //（直连首包 ~68ms vs 代理 ~871ms）。桌面浏览器与 Safari 标签页仍走直连，不受影响。
-            let isIOSPWAForAudio = false;
-            try {
-                const ua = navigator.userAgent || '';
-                const isIOS = /iPad|iPhone|iPod/.test(ua) ||
-                    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
-                const isStandalone = window.navigator.standalone === true ||
-                    !!(window.matchMedia && window.matchMedia('(display-mode: standalone)').matches);
-                isIOSPWAForAudio = isIOS && isStandalone;
-            } catch (e) {
-                isIOSPWAForAudio = false;
-            }
-
-            const orderedAudioUrls = isIOSPWAForAudio
-                ? [proxiedAudioUrl, preferredAudioUrl, originalAudioUrl, rawProxyUrl]
-                : (directIsHttps
-                    ? [preferredAudioUrl, originalAudioUrl, proxiedAudioUrl, rawProxyUrl]
-                    : [proxiedAudioUrl, preferredAudioUrl, originalAudioUrl, rawProxyUrl]);
+            const orderedAudioUrls = directIsHttps
+                ? [preferredAudioUrl, originalAudioUrl, proxiedAudioUrl, rawProxyUrl]
+                : [proxiedAudioUrl, preferredAudioUrl, originalAudioUrl, rawProxyUrl];
             candidateAudioUrls = Array.from(new Set(orderedAudioUrls.filter(Boolean)));
 
-            if (isIOSPWAForAudio) {
-                debugLog(`iOS PWA：音频走同源 /proxy 优先（后台不吃跨域节流）`);
-            } else if (directIsHttps) {
+            if (directIsHttps) {
                 debugLog(`音频地址为 https 直链，直连优先、代理兜底`);
             } else if (proxiedAudioUrl && proxiedAudioUrl !== originalAudioUrl) {
                 debugLog(`音频地址已通过代理转换为 HTTPS: ${proxiedAudioUrl}`);
@@ -8575,62 +8516,28 @@ async function playSong(song, options = {}) {
             updatePlayPauseButton();
             if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'playing';
 
-            // ⚡️ 锁屏元数据必须【同步】且【早于】play() 设置（2026-12-08 真机实测）⚡️
-            // iOS 在后台会把 play() 挂起很久、甚至一直不返回；原来这行写在 play() 成功之后，
-            // 后台切歌时永远执行不到，表现就是「播完控件空掉、歌名不换」。
-            // 两条坑都踩过：用 setTimeout 会排到 play() 之后；调下面那个 async 函数会卡在
-            // 它内部的 await 取封面上。所以这里只用已知字段同步设一个立刻生效的，
-            // 真封面交给末尾 500ms 那次（仅在确实播起来时才补）。
-            if ('mediaSession' in navigator) {
-                try {
-                    navigator.mediaSession.metadata = new MediaMetadata({
-                        title: song.name || '未知歌曲',
-                        artist: Array.isArray(song.artist) ? song.artist.join(', ') : (song.artist || '未知艺术家'),
-                        album: song.album || '',
-                        artwork: [{ src: window.location.origin + '/favicon.png', sizes: '512x512', type: 'image/png' }]
-                    });
-                } catch (e) { console.warn('锁屏元数据预设失败:', e); }
-            }
-
-            // ⚡️⚡️ 静音优先策略 ⚡️⚡️（2026-12-08 从最早实现 d37780a 恢复原版）
-            // 原注释：「浏览器自动播放策略只允许静音音频自动播放。
-            //          先静音播放，成功后再取消静音，确保自动播放成功。」
-            // ⚠️ v46 我以"play() 本来就成功、不需要静音兜底"为由把它删了，
-            //    但那样同时丢掉了它的另一个作用：**静音起步 → 播起来 → 放开音量**，
-            //    这本身就是一次输出通道的重新打开（和后面的"硬件通道强制握手"是同一类手法，
-            //    只是一个在起播时、一个在播稳之后）。
-            // 两点收紧：静音窗口固定 100ms（原版值）；取消静音用 await 串在本函数里执行完，
-            // 不挂在裸 setTimeout 上，避免被后台定时器节流拖成"一直静着"。
-            const inBackground = document.visibilityState === 'hidden';
+            // ⚡️⚡️ 静音优先策略 ⚡️⚡️
+            // 浏览器自动播放策略只允许静音音频自动播放。
+            // 先静音播放，成功后再取消静音，确保自动播放成功。
             try {
                 player.muted = true;
                 player.volume = safeVolume;
-                if (window.__pwaDiagMark) window.__pwaDiagMark('playCalled');
                 await player.play();
-                if (window.__pwaDiagMark) window.__pwaDiagMark('playResolved');
-                if (window.__pwaDiagMark) window.__pwaDiagMark(inBackground ? 'playBg' : 'playFg');
+                console.log('静音播放成功，准备取消静音');
+                // 短暂延迟后取消静音
                 await new Promise(r => setTimeout(r, 100));
                 player.muted = false;
-                if (window.__pwaDiagMark) window.__pwaDiagMark('unmuted');
-                if (player.muted) {
-                    // 兜一手：任何路径下把静音关掉，并记录一次「还静着」
-                    if (window.__pwaDiagMark) window.__pwaDiagMark('wasMuted');
-                    player.muted = false;
-                }
                 // 个别浏览器在"取消静音"这一步会把音频停下，兜一手
                 if (player.paused && !player.ended && playInitiatedByUser) {
                     armResumeOnGesture();
                     showNotification("点击页面任意处继续播放", "error", 6000);
                 }
             } catch (error) {
-                if (window.__pwaDiagMark) window.__pwaDiagMark('playRejected');
                 console.warn('静音播放也失败了:', error);
                 // 最后手段：直接尝试一次
                 try {
                     await player.play();
-                    if (window.__pwaDiagMark) window.__pwaDiagMark('playFallbackOk');
                 } catch (e) {
-                    if (window.__pwaDiagMark) window.__pwaDiagMark('playFallbackFail');
                     console.error('自动播放彻底失败:', e);
                     state.isPlaying = false;
                     endPlayIntent();
@@ -8641,48 +8548,41 @@ async function playSong(song, options = {}) {
                         showNotification("浏览器拦截了自动播放，点一下页面任意处继续", "error", 6000);
                     }
                     if (isIOSPWA && window.solaraAudioGuard) {
-                        // 软停：只降增益，不 close（close 会让锁屏控件回不来，见 guard.mute 注释）
-                        setTimeout(() => window.solaraAudioGuard.mute(), 2000);
+                        setTimeout(() => window.solaraAudioGuard.stop(), 2000);
                     }
                 }
             }
 
             // ⚡️⚡️ [核心修复 1] 硬件通道强制握手 ⚡️⚡️
-            // 原版（d37780a）就有，窗口也是 50ms；这里只补了观测埋点。
-            // 作用：播稳之后再抖一次静音，逼 iOS 重新打开音频输出通道。
-            // ⚠️ 定时器必须登记（圆桌 DN6）：不登记的话，上一首的定时器会在下一首播放途中
-            //    把 muted 置回 true，造成"播着播着突然没声"。playSong 开头已统一清一次。
             if (isIOS) {
-                clearHwJitterTimers();
-                state._hwJitterTimers.push(setTimeout(() => {
-                    if (!player.src || player.paused) return;
+                setTimeout(() => {
                     player.muted = true;
                     player.volume = safeVolume;
-                    state._hwJitterTimers.push(setTimeout(() => {
+                    setTimeout(() => {
                         player.muted = false;
-                        if (window.__pwaDiagMark) window.__pwaDiagMark('hwHandshake');
                         console.log('🔊 硬件通道强制握手完成');
-                    }, 50));
-                }, 100));
+                    }, 50);
+                }, 100);
             }
 
-            // ⚡️⚡️ 关于原版的「核心修复 2：播放成功后 3 秒停守卫」—— 这里**不恢复**，原因有据：
-            //   真机对照（v57 读数：保活 none / 抖动后控件消失 / ended 后控件没回来）证明：
-            //   守卫一旦退场，等 ended 之后 manageGuard 再想把它拉起来时，
-            //   新建的 AudioContext 没有用户手势、一出生就是 suspended，占不住音频会话，
-            //   于是「播完控件还在」这个能力就没了。
-            //   而守卫常驻并不影响出声 —— 出声靠的是静音优先 + 硬件通道握手（都在上面）。
-            //   ⇒ 保活全程常驻，只在回前台且真正空闲时由 manageGuard 收掉。
+            // ⚡️⚡️ [核心修复 2] 延迟关闭守护进程 ⚡️⚡️
+            if (isIOSPWA && window.solaraAudioGuard) {
+                console.log('⏳ 守护进程将在 3 秒后退出...');
+                setTimeout(() => {
+                    if (!player.paused) {
+                        window.solaraAudioGuard.stop();
+                        console.log('🛑 守护进程安全退出');
+                    }
+                }, 3000);
+            }
 
-            // 只在确实播起来时才补真封面，避免播放失败后锁屏显示一首没在放的歌
-            if (!player.paused) setTimeout(() => updateMediaMetadataForLockScreen(song), 500);
+            setTimeout(() => updateMediaMetadataForLockScreen(song), 500);
 
         } else {
             state.isPlaying = false;
             endPlayIntent();
             updatePlayPauseButton();
-            // 用户主动暂停/不自动播：软停（降增益），保留上下文
-            if (isIOSPWA && window.solaraAudioGuard) window.solaraAudioGuard.mute();
+            if (isIOSPWA && window.solaraAudioGuard) window.solaraAudioGuard.stop();
         }
 
         savePlayerState();
@@ -8695,8 +8595,7 @@ async function playSong(song, options = {}) {
         endPlayIntent();
         state.isPlaying = false;
         updatePlayPauseButton();
-        // 播放流程异常：软停（降增益），保留上下文 —— close 会让锁屏控件回不来
-        if (isIOSPWA && window.solaraAudioGuard) window.solaraAudioGuard.mute();
+        if (isIOSPWA && window.solaraAudioGuard) window.solaraAudioGuard.stop();
         // 用户可见的失败提示
         const msg = error.message || "未知错误";
         if (msg.includes("超时")) {
@@ -8821,56 +8720,7 @@ function handleAudioError(event) {
 
 function autoPlayNext() {
     console.log('🔄 触发自动连播...');
-
-    // ⚡️⚡️ 2026-12-08 真机终局补丁：**用一段静音循环顶住会话，别让 <audio> 真的停下来**。
-    //   真机顺序（用户全程盯着看）：播完 → 控件变成空白 → **紧接着整个消失**。
-    //   原因：ended 之后 <audio> 停止，iOS 判定"该 app 没有音频在播" ⇒
-    //     ① 立刻把锁屏元数据清成"未在播放"；② 随后连控件一并收走。
-    //   这时再想 resume() 保活是无效的 —— 没有正在播放的媒体，iOS 不给会话。
-    //   ⇒ 唯一可靠的办法是让"在播"这件事**从头到尾没有断过**：
-    //     ended 的瞬间立刻把同一个 <audio> 切到一段**静音循环数据**继续播，
-    //     会话于是始终有效，控件与歌名都留着；等下一首直链取回来，playSong 再换回真音频。
-    //     （静音源是内联 data URI，不占网络、不占缓存，1 秒长度、loop 播放。）
-    // 静音源用**内联 WAV**（不是 mp4）：8kHz / 8bit / 单声道 / 0.05 秒 / 采样值恒 128 = 绝对静音。
-    // 444 字节，base64 592 字符，不占网络也不进缓存；配 loop 用，等于"一直在播但没声音"。
-    const SILENT_LOOP = 'data:audio/wav;base64,UklGRrQBAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YZABAACAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICA';
-
-    let lastKnownSong = state.currentSong || state._lastSongMeta || null;
-    const rewriteMeta = () => {
-        if (!lastKnownSong) return;
-        try { updateMediaMetadataForLockScreen(lastKnownSong); } catch (e) { /* 忽略 */ }
-    };
-
-    // ① 先把元数据补一遍，并按 iOS 清空的节奏再补两次
-    rewriteMeta();
-    setTimeout(rewriteMeta, 250);
-    setTimeout(rewriteMeta, 800);
-
-    // ② 关键：把 <audio> 切到静音循环，让"正在播放"这件事不断档
-    try {
-        const p = dom.audioPlayer;
-        if (p) {
-            p.src = SILENT_LOOP;
-            p.loop = true;
-            p.muted = false;
-            p.volume = 0.0001;   // 几乎无声，但保留一个有效音量，避免被判成静音播放
-            p.play().catch(() => { /* 后台可能被拒，交给下一首直接播放 */ });
-        }
-    } catch (e) { /* 忽略 */ }
-
-    try {
-        if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'playing';
-    } catch (e) { /* 忽略 */ }
-
-    // ⚡️⚡️ 更要紧的一步：把保活**立刻接回来**占住音频会话。
-    //   <audio> 一 ended，它自己就不再持有会话了 —— 这就是"播完控件直接消失"的真正原因。
-    //   播放期间我们是故意让保活挂起、把会话让给 <audio> 的（否则冻结的上下文会把它拖哑），
-    //   所以这一刻必须由保活顶上，等下一首起播时 playSong 又会把它挂起让位。
-    //   这样：播放中有声、播完到下一首之间的空档控件不丢。
-    try {
-        if (window.solaraAudioGuard) window.solaraAudioGuard.start();
-    } catch (e) { /* 忽略 */ }
-
+    
     // 强制重置播放锁，防止因为上一首结束时的状态错误导致无法切歌
     state._isPlayingSong = false;
     
@@ -8885,60 +8735,9 @@ function autoPlayNext() {
     }
 
     if (typeof playNext === 'function') {
-        // 后台自动切歌后要做一次「硬件重同步」：pause()→currentTime+0.001→play()，
-        // 强制 iOS 重新打开音频输出（本文件 :5319 的注释留着这条的历史）。
-        //
-        // ⚠️ 2026-12-08 真机教训：**不能挂在 playNext() 的 promise 上**。
-        //    原来写的是 Promise.resolve(playNext()).then(...)，真机读数 `重同步 试0/成0/败0` ——
-        //    playNext 里是一串异步取链（要联网拿下一首地址），那个 promise 根本走不到 then，
-        //    整段逻辑等于没跑。所以改成「打标记 + 等 playing 事件再动手」：
-        //    新歌真的要出声的那一刻才是重同步的正确时机。
-        state._autoNextNeedsResync = document.visibilityState === 'hidden';
         playNext();
     }
     updatePlayPauseButton();
-}
-
-// 新歌真的要出声了（playing）之后，如果这一轮是后台自动切歌，就补一次硬件重同步。
-// 由 audioPlayer 的 playing 监听调用（见 :4700 附近的监听器）。
-function maybeResyncAfterAutoNext() {
-    if (!state._autoNextNeedsResync) return;
-    state._autoNextNeedsResync = false;
-    if (window.__pwaDiagMark) window.__pwaDiagMark('resyncTry');
-    // 稍等一拍，让 WebKit 把新流挂到音频会话上，再动它
-    setTimeout(forceBackgroundAudioResync, 200);
-}
-
-// 后台「硬件重同步」：iOS 在后台不给新起的音频流输出声音
-// （真机实测分界：锁屏前已在播的那首有声；播完自动切过来的那首只有进度、没声音）。
-// 这一招是项目里原本就有、后被移除的做法（见 :5319 注释），现在只在后台切歌后调用一次。
-// 代价是听感上会"顿一下"（pause→seek→play），换来的是新歌真的出声。
-function forceBackgroundAudioResync() {
-    const p = dom.audioPlayer;
-    if (!p || !p.src) return;
-    try {
-        if (p.paused) {
-            // 已经停着，说明是别的原因，直接试着播
-            p.play().catch(console.warn);
-            return;
-        }
-        const t = p.currentTime;
-        p.pause();
-        p.currentTime = t + 0.001;
-        const pr = p.play();
-        if (pr && typeof pr.then === 'function') {
-            pr.then(() => {
-                if (window.__pwaDiagMark) window.__pwaDiagMark('resyncOk');
-                // 重同步顺手确保不静音（某些路径会给 muted 留个 true）
-                if (p.muted) p.muted = false;
-            }).catch((err) => {
-                if (window.__pwaDiagMark) window.__pwaDiagMark('resyncFail');
-                console.warn('硬件重同步失败:', err);
-            });
-        }
-    } catch (err) {
-        console.warn('硬件重同步异常:', err);
-    }
 }
 
 // 修复：播放下一首 - 支持播放模式和统一播放列表
@@ -9599,39 +9398,10 @@ function hideNotification() {
     let audioCtx = null;
     let oscillator = null;
     let guardInterval = null;
-    // 保活增益节点提到模块级：面板要能在真机上现场切档位，不用反复装包
-    let guardGain = null;
-    // 可选增益档位（从小到大）。振荡器是 1Hz 次声波，人耳听不见，
-    // 所以这里试的是「低到 iOS 不认」与「高到可能漏音」之间的分界，不是听感大小。
-    const GUARD_GAINS = [0.000001, 0.00001, 0.0001, 0.001, 0.01];
-    let guardGainIndex = 1;   // 默认 0.00001（比原来的 0.000001 高一档，先小步试）
     
     // 初始化一个极低功耗的静音守护进程
     function initGuard() {
-        // 🛑 2026-12-08 三次真机对照后的最终结论（前两版判断各错一半，这里记清楚）：
-        //  ① **保活确实在托住锁屏控件** —— v58 锁屏时有保活 ⇒ 控件在；
-        //     v63 把保活整个停用 ⇒ 控件播完直接消失。所以不能停用。
-        //  ② **但保活会拖累声音** —— v61 读数 `running 时12.5`，上下文被 iOS 静默挂起
-        //     （state 仍写 running、时钟冻结），占着共享音频会话却不工作，<audio> 跟着失声。
-        //  ③ **close() 会当场打掉控件** —— v62 用户点亮屏幕看到"封面出现后瞬间清空"。
-        // ⇒ 结论：保活要**常驻**，但必须做两件事：
-        //     a) 能自己发现"时钟冻结"并原地唤醒（见下面 guardInterval 的新逻辑）；
-        //     b) 任何收尾都只 suspend()，**永不 close()**（见 stopGuard）。
-        if (audioCtx) {
-            // 复用已有上下文时要做两件事：
-            //  ① 它可能正被 suspend 着（stopGuard 挂起的），要唤醒；
-            //  ② ⚡️ **把增益恢复到档位** —— 真机血的教训（v65 读数：`保活 running 时1.6 增益 0`）：
-            //     增益为 0 就等于没有任何声音输出，iOS 判定"该 app 没在播音频"，照样收走控件。
-            //     上下文活着 ≠ 会话被占住，**必须真的在出声**。
-            // 原来这里只 resume 就 return，等于"叫醒了一个哑巴"。
-            if (audioCtx.state === 'suspended') {
-                audioCtx.resume().catch(() => { /* 无手势时可能失败，交给 guardInterval 重试 */ });
-            }
-            if (guardGain) {
-                try { guardGain.gain.value = GUARD_GAINS[guardGainIndex]; } catch (e) { /* 忽略 */ }
-            }
-            return;
-        }
+        if (audioCtx) return;
         
         const AudioContext = window.AudioContext || window.webkitAudioContext;
         if (!AudioContext) return;
@@ -9641,62 +9411,30 @@ function hideNotification() {
             
             // 创建振荡器
             oscillator = audioCtx.createOscillator();
-            guardGain = audioCtx.createGain();
+            const gainNode = audioCtx.createGain();
             
-            // 设置极低频率和增益 (1Hz 次声波，人耳听不见，但硬件必须保持开启)
+            // 设置极低频率和增益 (人耳听不见，但硬件必须保持开启)
             oscillator.type = 'sine';
-            oscillator.frequency.value = 1;
-            guardGain.gain.value = GUARD_GAINS[guardGainIndex];
+            oscillator.frequency.value = 1; // 1Hz 极低频
+            gainNode.gain.value = 0.000001; // 极低增益
             
-            oscillator.connect(guardGain);
-            guardGain.connect(audioCtx.destination);
+            oscillator.connect(gainNode);
+            gainNode.connect(audioCtx.destination);
             
             oscillator.start();
-
-            // ⚡️⚡️ 关键一行（2026-12-08 真机读数坐实）：新建的 AudioContext 在 iOS 上
-            // **默认就是 suspended**，必须显式 resume() 才会真的开始跑。
-            // 缺了它，上下文的状态会一直停在 suspended、currentTime 恒为 0，
-            // 等于"假装挂了个守卫"——它不占任何音频会话，锁屏控件就没有东西托着。
-            // 真机证据（v60 面板）：`保活 suspended 时0 振1 / 静音0 音量1.00`
-            //   → 振荡器在、没静音、音量正常，但时钟 0 秒没走过一次。
-            // 原版 AudioGuard.start() 里就有这句，我这份漏了。
-            if (audioCtx.state === 'suspended') {
-                audioCtx.resume().catch(e => console.warn('🛡️ 首次 resume 失败（可能需要手势）:', e));
-            }
-
+            
             console.log('🛡️ 音频保活守卫已启动');
             
-            // ⚡️⚡️ 冻结自愈（2026-12-08 v61 真机坐实后加的）：只判 suspended 不够。
-            //   iOS 在后台会把上下文**静默挂起**：state 照样报 running，但 currentTime 冻住不动。
-            //   这种"半死不活"最坏 —— 它占着共享音频会话却不工作，<audio> 跟着没声
-            //   （v61 读数：`保活 running 时12.5 振1`，整首无声，解锁才出声）。
-            //   ⇒ 每 3 秒采样一次时钟：读数没动就原地 wake（suspend→resume 同一对象，
-            //     **绝不 close、绝不重建**，避免 v55「重建 38」耗光名额的灾难）。
-            let lastCtxTime = -1;
-            let frozenHits = 0;
+            // 监听状态，如果被挂起则尝试恢复
             guardInterval = setInterval(() => {
-                if (!audioCtx) return;
-                const st = audioCtx.state;
-                if (st === 'suspended') {
-                    audioCtx.resume().catch(() => { /* 后台无手势时可能失败，下一轮再试 */ });
-                    return;
+                if (audioCtx && audioCtx.state === 'suspended') {
+                    audioCtx.resume().then(() => {
+                        console.log('🛡️ AudioContext 已恢复');
+                    }).catch(e => {
+                        console.warn('🛡️ 恢复 AudioContext 失败:', e);
+                    });
                 }
-                if (st === 'running') {
-                    const now = audioCtx.currentTime;
-                    if (lastCtxTime >= 0 && now === lastCtxTime) {
-                        frozenHits++;
-                        // 连续两次采样都没走 = 确认冻结，原地唤醒一次
-                        if (frozenHits >= 2) {
-                            frozenHits = 0;
-                            if (window.__pwaDiagMark) window.__pwaDiagMark('guardWake');
-                            audioCtx.suspend().then(() => audioCtx.resume()).catch(() => {});
-                        }
-                    } else {
-                        frozenHits = 0;
-                    }
-                    lastCtxTime = now;
-                }
-            }, 3000);
+            }, 10000); // 每10秒检查一次
             
         } catch (error) {
             console.error('🛡️ 音频保活守卫启动失败:', error);
@@ -9705,88 +9443,55 @@ function hideNotification() {
     
     // 停止守卫
     function stopGuard() {
-        // ⚠️ 原版 AudioGuard.stop() 的第一行就是 `if (!this.isActive) return;`，
-        // 我这份漏掉了这条守卫（2026-12-08 真机踩到）：
-        // 少了它，每次 manageGuard 判到"正在播、不需要守卫"都会再走一遍 stopGuard，
-        // 而下面会 audioCtx.close() —— 在 iOS 上关掉 AudioContext 会打断正在播放的音频，
-        // 真机现象就是「播了一半突然自动暂停、按播放没反应、控件闪白，解锁后才恢复」。
-        // 补回来：已经全空就当作已停，直接返回（原版 `if (!isActive) return` 的等价物）。
-        if (!audioCtx && !oscillator && !guardInterval) return;
-
-        // ⚠️ 2026-12-08 修正：v59 这里曾加过"正在播放就拒绝关闭"的拦截，
-        //   理由是"close 会打断 <audio>"。真机证明那个判断是错的：
-        //   真正拖累 <audio> 的是**留在那里但被系统静默挂起的上下文**（会话被它占着却不工作），
-        //   而播放中把保活彻底关掉，反而让 <audio> 独占总有会话、声音正常。
-        //   ⇒ 拦截已移除，恢复"能停就真停"。
-        //   （v57 那次"播一半自动暂停"的真凶后来查明是握手 setTimeout 跨歌残留，见 DN6。）
-        if (window.__pwaDiagMark) window.__pwaDiagMark('stopReal');
-
-        // ⚠️ **不要在这里把增益归 0**。曾经加过（想更保险地"静音"），结果真机读数是
-        //   `保活 running 时1.6 增益 0` —— 上下文在跑、时钟在走，但零增益等于没有声音输出，
-        //   iOS 判定"该 app 没在播音频"，锁屏控件照样被收走。
-        //   挂起（suspend）本身就已经不出声了，不需要再手动归零；反过来，一旦归零，
-        //   下次 initGuard 复用这个上下文时若不恢复增益，它就永远是个哑巴。
-        if (audioCtx && audioCtx.state === 'running') {
+        if (oscillator) {
             try {
-                audioCtx.suspend().catch(() => { /* 忽略 */ });
-            } catch (error) { /* 忽略 */ }
+                oscillator.stop();
+                oscillator.disconnect();
+                oscillator = null;
+            } catch (error) {
+                console.error('🛡️ 停止守卫失败:', error);
+            }
         }
-
-        console.log('🛡️ 音频保活守卫已挂起（上下文与振荡器保留，可随时恢复）');
+        
+        if (guardInterval) {
+            clearInterval(guardInterval);
+            guardInterval = null;
+        }
+        
+        console.log('🛡️ 音频保活守卫已停止');
     }
     
     // 智能管理守卫状态
     function manageGuard() {
         const isLockScreen = document.visibilityState === 'hidden';
-        // ⚠️ 取链/缓冲期间 audioPlayer.paused 为 true，**且首播时 src 可能还是空的**，
-        // 所以 pendingPlay 必须独立于 src 判定，否则切歌那一下会被判成"没在播"
-        // ⚠️ 圆桌 BN4：原来写成 `a && b || c`，靠运算符优先级碰巧对了，但语义含糊 ——
-        // pendingPlay 是全局的，可能在别的歌上为 true，判断就会失真。
-        // 显式写清：有 src 且没在暂停 = 正在播；或者这一轮正在等播放（pendingPlay）。
-        const hasActiveAudio = !!dom.audioPlayer && !!dom.audioPlayer.src &&
-                               (!dom.audioPlayer.paused || state.pendingPlay === true);
-
-        // ⚠️ 2026-12-08 真机定论（v61 读数：保活 running 时12.5 振1，但整首没声，解锁才出声）：
-        //   AudioContext 与 <audio> **共用同一个音频会话**。保活一旦被 iOS 静默挂起
-        //   （state 仍写 running、时钟却冻结在十几秒），整个会话跟着失效 ⇒ <audio> 也没声。
-        //   这就是「常驻保活 = 全程无声」的真正原因，也解释了用户观察到的负相关：
-        //     保活不存在 → <audio> 独占会话 → 有声，但控件留不住
-        //     保活真在跑 → 有声 + 控件在
-        //     保活半死不活（被挂起）→ 会话失效 → 没声，控件也只剩空壳
-        //   ⇒ 结论：**播放期间保活必须彻底退场，把会话还给 <audio>**；
-        //      只在「没在播放」的空档里挂它，用来托住锁屏控件与 metadata。
-        if (hasActiveAudio) {
-            if (audioCtx) stopGuard();
-            return;
+        const hasActiveAudio = dom.audioPlayer && 
+                               dom.audioPlayer.src && 
+                               !dom.audioPlayer.paused;
+        
+        if (isLockScreen && !hasActiveAudio) {
+            // 锁屏且没有音乐播放时，启动守卫
+            if (!audioCtx) {
+                console.log('🛡️ 锁屏无音乐，启动音频保活');
+                initGuard();
+            }
+        } else {
+            // 有音乐播放或不在锁屏时，停止守卫
+            if (audioCtx) {
+                console.log('🛡️ 有音乐播放/非锁屏，停止音频保活');
+                stopGuard();
+            }
         }
-
-        if (isLockScreen) {
-            // 播完/暂停 且 锁屏：挂保活占位，让锁屏控件和歌名有东西托着
-            initGuard();
-            if (guardGain) { try { guardGain.gain.value = GUARD_GAINS[guardGainIndex]; } catch (e) { /* 忽略 */ } }
-            return;
-        }
-
-        // 前台且没在播：彻底收掉，不留半死的上下文拖累下一次播放
-        if (audioCtx) stopGuard();
     }
 
-    // iOS 需要用户交互才能启动 AudioContext。
-    // ⚡️ 2026-12-08 真机修正：原来这里只管 initGuard，而 initGuard 里
-    // `if (audioCtx) return` 会直接返回、**不会唤醒已存在但 suspended 的上下文**；
-    // 而且它执行一次就把监听移除了，之后再被系统挂起就永远没机会唤醒。
-    // 现在：每次点击/触摸都尝试唤醒（resume 本身几乎无开销），监听常驻。
+    // iOS 需要用户交互才能启动 AudioContext
     const activate = () => {
         initGuard();
-        if (audioCtx && audioCtx.state === 'suspended') {
-            audioCtx.resume().catch(e => console.warn('🛡️ 手势唤醒守卫失败:', e));
-        }
+        document.removeEventListener('click', activate);
+        document.removeEventListener('touchstart', activate);
     };
     
     document.addEventListener('click', activate);
     document.addEventListener('touchstart', activate);
-    // 额外：手指抬起也算一次手势窗口，别放过
-    document.addEventListener('touchend', activate);
     
     // 延迟初始检查
     setTimeout(() => {
@@ -9815,249 +9520,13 @@ function hideNotification() {
     window.solaraAudioGuard = {
         start: initGuard,
         stop: stopGuard,
-        // ⚡️ 软停（2026-12-08 圆桌 D2/A2 之后新增）：只把增益降到 0 让它空转，
-        // 上下文与振荡器全部保留。播放失败 / 用户暂停时走这个，不走 close ——
-        // close 掉之后，再锁屏新建的上下文没有用户手势、一出生就是 suspended，
-        // 占不住音频会话，锁屏控件就回不来了。
-        mute: () => {
-            if (!audioCtx) return;
-            if (guardGain) { try { guardGain.gain.value = 0; } catch (e) { /* 忽略 */ } }
-            if (window.__pwaDiagMark) window.__pwaDiagMark('guardMute');
-        },
-        // 从软停恢复（真音量为 0 时把原档位放回去）
-        unmute: () => {
-            if (!audioCtx) return;
-            if (guardGain) { try { guardGain.gain.value = GUARD_GAINS[guardGainIndex]; } catch (e) { /* 忽略 */ } }
-        },
         status: () => ({
             isActive: !!audioCtx,
             contextState: audioCtx ? audioCtx.state : 'none',
-            // 振荡器是不是真在跑 + 它的时钟走没走 —— 用来区分「保活挂着但没出声」和「保活根本没跑」
-            oscRunning: !!oscillator,
-            contextTime: audioCtx ? Math.round(audioCtx.currentTime * 10) / 10 : 0,
-            gain: guardGain ? guardGain.gain.value : (GUARD_GAINS[guardGainIndex] || 0),
-            gainIndex: guardGainIndex,
-            gainSteps: GUARD_GAINS,
             lockScreen: document.visibilityState === 'hidden',
             hasAudio: dom.audioPlayer ? !!dom.audioPlayer.src : false
-        }),
-        // 真机现场调档：面板点一下换一档，避免为了试一个数字反复装包
-        setGain: (v) => {
-            const i = GUARD_GAINS.indexOf(v);
-            if (i >= 0) guardGainIndex = i;
-            if (guardGain) guardGain.gain.value = v;
-            console.log('🛡️ 保活增益设为', v);
-            return v;
-        },
-        nextGain: () => {
-            guardGainIndex = (guardGainIndex + 1) % GUARD_GAINS.length;
-            const v = GUARD_GAINS[guardGainIndex];
-            if (guardGain) guardGain.gain.value = v;
-            console.log('🛡️ 保活增益切到', v);
-            return v;
-        }
+        })
     };
-})();
-
-// ================================================
-// 🩺 PWA 播放诊断埋点（2026-12-08 · 纯观测，不改业务逻辑）
-// 目的：真机定位「锁屏播完一首就停」断在哪一环。
-// 手法：只挂事件监听 + 自己数 1 秒 tick，**不碰播放与保活的任何代码**。
-// 读数：解锁后看屏幕左下角那块，把四行数字念出来即可。
-// 验证完成后把本段整段删除，不留痕迹。
-// ================================================
-(function initPlaybackDiagnostics() {
-    const isIOSLike = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
-        (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
-    if (!isIOSLike) return;
-
-    const KEY = 'al_diag_v1';
-    const st = {
-        guardStart: 0,    // 保活启动次数（1 秒采样，快速启停可能漏计，仅作参考）
-        guardStop: 0,     // 保活停止次数（同上）
-        guardOnTicks: 0,  // 保活处于活跃状态的采样秒数（这个口径不受采样盲区影响）
-        ticks: 0,         // 本模块自己的 1 秒心跳总数
-        hiddenTicks: 0,   // 本次锁屏期间累计的心跳数（核心证据：后台定时器还跑不跑）
-        ended: 0,         // audio 的 ended 是否触发
-        playing: 0,       // audio 真的开始出声的次数
-        playError: 0,     // audio 报错次数
-        waitCount: 0,     // waiting（缓冲/加载）次数
-        hiddenCount: 0,   // 进入后台次数
-        visibleCount: 0   // 回到前台次数
-    };
-
-    try {
-        const raw = localStorage.getItem(KEY);
-        if (raw) {
-            const o = JSON.parse(raw);
-            if (o && o.st) Object.assign(st, o.st);
-        }
-    } catch (e) {}
-
-    let saveAt = 0;
-    let guardOn = false;
-
-    // 供业务代码埋点（playSong 里调用）。未 boot 时也能安全调用：
-    // render/save 是函数声明，会提升；bodyEl 为 null 时 render 自己会返回。
-    window.__pwaDiagMark = function (name) {
-        if (typeof name !== 'string') return;
-        st[name] = (st[name] || 0) + 1;
-        render();
-        save(true);
-    };
-    function save(force) {
-        const now = Date.now();
-        if (!force && now - saveAt < 5000) return;
-        saveAt = now;
-        try { localStorage.setItem(KEY, JSON.stringify({ st: st, v: 1 })); } catch (e) {}
-    }
-
-    let panel = null;
-    let bodyEl = null;
-    let collapsed = false;
-
-    function render() {
-        if (!bodyEl) return;
-        if (collapsed) {
-            bodyEl.textContent = '诊断 ' + st.ticks + ' · 保活' + st.guardStart + ' · ended' + st.ended;
-            return;
-        }
-        bodyEl.textContent =
-            '保活 启' + st.guardStart + '/停' + st.guardStop + '（活跃 ' + st.guardOnTicks + ' 秒）\n' +
-            'tick ' + st.ticks + '（锁屏内 ' + st.hiddenTicks + '）\n' +
-            'ended ' + st.ended + ' · playing ' + st.playing + ' · 出错 ' + st.playError + '\n' +
-            'play 调' + (st.playCalled || 0) + '/成' + (st.playResolved || 0) + '/拒' + (st.playRejected || 0) +
-            '（后' + (st.playBg || 0) + '/前' + (st.playFg || 0) + '）\n' +
-            // 后台硬件重同步：试/成/败 —— 用来确认这招有没有真的被触发、有没有真的播起来
-            '重同步 试' + (st.resyncTry || 0) + '/成' + (st.resyncOk || 0) + '/败' + (st.resyncFail || 0) + '\n' +
-            // 握手 = 硬件通道强制握手；重建 = 上下文重建次数；退场 = 守卫真正收掉；
-            // 解静 = 静音起步后放开；实停 = 守卫被真正 close 的次数（播放中会退场，所以会涨）
-            '握手 ' + (st.hwHandshake || 0) + ' · 重建 ' + (st.ctxStalled || 0) +
-            ' · 退场 ' + (st.guardHandoff || 0) + ' · 解静 ' + (st.unmuted || 0) +
-            ' · 实停 ' + (st.stopReal || 0) + '\n' +
-            '锁屏 ' + st.hiddenCount + ' 次 / 解锁 ' + st.visibleCount + ' 次\n' +
-            '视口 ' + window.innerHeight + '/' + document.documentElement.clientHeight +
-            '/' + screen.height + '/' + (window.visualViewport ? Math.round(window.visualViewport.height) : 0) + '\n' +
-            guardLine();
-    }
-
-    // 保活实况：会话状态 + 振荡器跑没跑 + 音频元素自身的静音/音量
-    // 用来区分「保活挂着却没出声」「保活根本没跑」「被静音了」三种完全不同的病
-    function guardLine() {
-        let g = {};
-        try {
-            if (window.solaraAudioGuard && window.solaraAudioGuard.status) g = window.solaraAudioGuard.status();
-        } catch (e) { /* 忽略 */ }
-        const ap = document.getElementById('audioPlayer');
-        return '保活 ' + (g.contextState || 'none') +
-            ' 时' + (g.contextTime == null ? '?' : g.contextTime) +
-            ' 振' + (g.oscRunning ? 1 : 0) +
-            ' / 静音' + (ap ? (ap.muted ? 1 : 0) : '?') +
-            ' 音量' + (ap && typeof ap.volume === 'number' ? ap.volume.toFixed(2) : '?') + '\n' +
-            '增益 ' + (g.gain == null ? '?' : g.gain) +
-            '（' + ((g.gainIndex == null ? 0 : g.gainIndex) + 1) + '/5）点下面按钮换档';
-    }
-
-    function bump(name) {
-        st[name] = (st[name] || 0) + 1;
-        render();
-        save();
-    }
-
-    function boot() {
-        // 幂等：重复注入 / 缓存双加载时不许叠加监听与面板
-        if (window.__pwaDiagBooted || document.getElementById('pwa-diag')) return;
-        window.__pwaDiagBooted = true;
-
-        const audio = document.getElementById('audioPlayer');
-        if (audio) {
-            audio.addEventListener('ended', function () { bump('ended'); });
-            audio.addEventListener('playing', function () { bump('playing'); });
-            audio.addEventListener('error', function () { bump('playError'); });
-            audio.addEventListener('waiting', function () { bump('waitCount'); });
-        }
-
-        document.addEventListener('visibilitychange', function () {
-            if (document.visibilityState === 'hidden') {
-                st.hiddenCount += 1;
-                st.hiddenTicks = 0;           // 每次进后台重新计数
-            } else {
-                st.visibleCount += 1;
-            }
-            render();
-            save(true);
-        });
-
-        // 自己数心跳：锁屏期间这个数还在涨 = 后台定时器没被冻结
-        setInterval(function () {
-            st.ticks += 1;
-            if (document.visibilityState === 'hidden') st.hiddenTicks += 1;
-            // 顺带观测保活开关状态变化（只读 status，不调用 start/stop）
-            try {
-                var g = window.solaraAudioGuard;
-                var active = !!(g && typeof g.status === 'function' && g.status().isActive);
-                if (active) { st.guardOnTicks += 1; }
-                if (active && !guardOn) { st.guardStart += 1; }
-                if (!active && guardOn) { st.guardStop += 1; }
-                guardOn = active;
-            } catch (e) {}
-            render();
-            save();
-        }, 1000);
-
-        panel = document.createElement('div');
-        panel.id = 'pwa-diag';
-        panel.style.cssText =
-            'position:fixed;left:8px;bottom:120px;z-index:2147483646;' +
-            'font:11px/1.4 -apple-system,Menlo,monospace;color:#fff;' +
-            'background:rgba(0,0,0,0.62);padding:6px 8px;border-radius:8px;' +
-            'white-space:pre;max-width:64vw;overflow:hidden;' +
-            'border:1px solid rgba(255,255,255,0.18)';
-        bodyEl = document.createElement('div');
-        panel.appendChild(bodyEl);
-        panel.addEventListener('click', function () {
-            collapsed = !collapsed;
-            render();
-        });
-        // 保活增益换档按钮（2026-12-08 修正）：原本想用面板双击切换，但 iOS 上双击被
-        // "双击缩放"手势吞掉，事件根本传不到页面（真机反馈：双击没反应）。改成明确按钮。
-        // 按钮挂在 panel 上而不是 bodyEl 里，所以每次 render() 重写文本不会把它清掉。
-        const gainBtn = document.createElement('div');
-        gainBtn.id = 'pwa-diag-gain';
-        gainBtn.style.cssText =
-            'margin-top:5px;padding:4px 8px;border-radius:6px;text-align:center;' +
-            'background:rgba(255,255,255,0.26);cursor:pointer';
-        gainBtn.textContent = '换保活档位';
-        gainBtn.addEventListener('click', function (ev) {
-            ev.stopPropagation();   // 别让面板的折叠逻辑吃到这一下
-            ev.preventDefault();
-            try {
-                if (window.solaraAudioGuard && window.solaraAudioGuard.status) {
-                    const before = window.solaraAudioGuard.status().gain;
-                    const v = window.solaraAudioGuard.nextGain
-                        ? window.solaraAudioGuard.nextGain()
-                        : null;
-                    console.log('换档:', before, '->', v);
-                } else {
-                    console.warn('保活守卫未就绪，换档无效');
-                }
-                render();
-            } catch (e) {
-                console.warn('换档失败:', e);
-            }
-        });
-        panel.appendChild(gainBtn);
-        document.body.appendChild(panel);
-        render();
-
-        window.__pwaDiag = st;
-    }
-
-    if (document.readyState === 'loading') {
-        document.addEventListener('DOMContentLoaded', boot);
-    } else {
-        setTimeout(boot, 0);
-    }
 })();
 
 // ================================================
@@ -10068,26 +9537,6 @@ async function registerSW() {
     try {
         const reg = await navigator.serviceWorker.register('/service-worker.js', { scope: '/' });
         debugLog(`[PWA] Service Worker 注册成功 (${reg.active ? '激活' : '等待中'})`);
-
-        // 新 SW 接管后自动刷一次（2026-12-08）
-        // 痛点：iOS PWA 冷启动时，页面早就用**旧缓存**的 JS 跑完了，SW 才在后台换成新版，
-        // 于是用户看到的一直是上一版的界面 —— 真机反馈「明明部署了新版，面板还显示旧文案」。
-        // 以前的办法是"彻底关掉再开两次"，太容易漏。这里在 controllerchange 时自动 reload 一次。
-        // ⚠️ 只在"当前没在播歌"时刷：正在放歌时刷新会打断音频，得不偿失（用户宁可用旧版听歌）。
-        if (!window.__swReloadBound) {
-            window.__swReloadBound = true;
-            navigator.serviceWorker.addEventListener('controllerchange', () => {
-                try {
-                    const ap = document.getElementById('audioPlayer');
-                    if (ap && ap.src && !ap.paused) {
-                        debugLog('[PWA] 新版本已就绪，但正在播放，暂不刷新');
-                        return;
-                    }
-                } catch (e) { /* 忽略 */ }
-                debugLog('[PWA] 检测到新版本已接管，自动刷新一次');
-                location.reload();
-            });
-        }
         return reg;
     } catch (e) {
         console.warn('[PWA] Service Worker 注册失败:', e);
