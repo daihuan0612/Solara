@@ -8624,7 +8624,8 @@ async function playSong(song, options = {}) {
                         showNotification("浏览器拦截了自动播放，点一下页面任意处继续", "error", 6000);
                     }
                     if (isIOSPWA && window.solaraAudioGuard) {
-                        setTimeout(() => window.solaraAudioGuard.stop(), 2000);
+                        // 软停：只降增益，不 close（close 会让锁屏控件回不来，见 guard.mute 注释）
+                        setTimeout(() => window.solaraAudioGuard.mute(), 2000);
                     }
                 }
             }
@@ -8663,7 +8664,8 @@ async function playSong(song, options = {}) {
             state.isPlaying = false;
             endPlayIntent();
             updatePlayPauseButton();
-            if (isIOSPWA && window.solaraAudioGuard) window.solaraAudioGuard.stop();
+            // 用户主动暂停/不自动播：软停（降增益），保留上下文
+            if (isIOSPWA && window.solaraAudioGuard) window.solaraAudioGuard.mute();
         }
 
         savePlayerState();
@@ -8676,7 +8678,8 @@ async function playSong(song, options = {}) {
         endPlayIntent();
         state.isPlaying = false;
         updatePlayPauseButton();
-        if (isIOSPWA && window.solaraAudioGuard) window.solaraAudioGuard.stop();
+        // 播放流程异常：软停（降增益），保留上下文 —— close 会让锁屏控件回不来
+        if (isIOSPWA && window.solaraAudioGuard) window.solaraAudioGuard.mute();
         // 用户可见的失败提示
         const msg = error.message || "未知错误";
         if (msg.includes("超时")) {
@@ -9662,18 +9665,19 @@ function hideNotification() {
         //   原因：锁屏控件能活，靠的是"这个 app 有一个活动的音频会话"；
         //   保活就是这个占位的东西。它一退场（audioCtx = null），会话结束，控件立刻消失
         //   —— 真机现象「播完控制没了、解锁才回来」就是这一条。
-        //   ⚠️ 之前那版"控件在但全程没声音"，不是因为保活常驻，而是因为当时还缺
-        //      「静音优先」和「硬件通道强制握手」（v55 才补齐）。现在三样齐了：
-        //      保活常驻（控件在）+ 静音起步 + 50ms 抖动（有声音），不冲突。
-        //   ⚠️ 也别再"每轮都重新 initGuard"—— initGuard 里有 `if (audioCtx) return`，
-        //      已存在就什么都不做，不会重复建。
+        // ⚠️ 2026-12-08 圆桌 D2 命中真机（v58 读数：退场 4 / 保活 none / 控件不在）：
+        //   **前台也不能把它收掉**。收掉之后用户再锁屏，initGuard 新建的 AudioContext
+        //   没有用户手势、一出生就是 suspended，占不住会话 ⇒ 控件又没了。
+        //   所以前台"空闲"只把增益降到 0 让它空转，上下文与振荡器全部保留。
         if (isLockScreen) {
             initGuard();
-        } else if (!hasActiveAudio) {
-            // 回到前台且确实闲着：这时不需要占位，收掉省电
-            if (audioCtx) {
-                stopGuard();
-            }
+            // 之前可能被软停（增益 0），进锁屏要把档位放回去，否则"挂着但等于没挂"
+            if (guardGain) { try { guardGain.gain.value = GUARD_GAINS[guardGainIndex]; } catch (e) { /* 忽略 */ } }
+            return;
+        }
+        // 前台：只调增益，不 close、不停振荡器。
+        if (audioCtx && guardGain && !hasActiveAudio) {
+            try { guardGain.gain.value = 0; } catch (e) { /* 忽略 */ }
         }
     }
 
@@ -9714,6 +9718,20 @@ function hideNotification() {
     window.solaraAudioGuard = {
         start: initGuard,
         stop: stopGuard,
+        // ⚡️ 软停（2026-12-08 圆桌 D2/A2 之后新增）：只把增益降到 0 让它空转，
+        // 上下文与振荡器全部保留。播放失败 / 用户暂停时走这个，不走 close ——
+        // close 掉之后，再锁屏新建的上下文没有用户手势、一出生就是 suspended，
+        // 占不住音频会话，锁屏控件就回不来了。
+        mute: () => {
+            if (!audioCtx) return;
+            if (guardGain) { try { guardGain.gain.value = 0; } catch (e) { /* 忽略 */ } }
+            if (window.__pwaDiagMark) window.__pwaDiagMark('guardMute');
+        },
+        // 从软停恢复（真音量为 0 时把原档位放回去）
+        unmute: () => {
+            if (!audioCtx) return;
+            if (guardGain) { try { guardGain.gain.value = GUARD_GAINS[guardGainIndex]; } catch (e) { /* 忽略 */ } }
+        },
         status: () => ({
             isActive: !!audioCtx,
             contextState: audioCtx ? audioCtx.state : 'none',
