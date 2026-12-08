@@ -9862,6 +9862,26 @@ async function registerSW() {
     try {
         const reg = await navigator.serviceWorker.register('/service-worker.js', { scope: '/' });
         debugLog(`[PWA] Service Worker 注册成功 (${reg.active ? '激活' : '等待中'})`);
+
+        // 新 SW 接管后自动刷一次（2026-12-08）
+        // 痛点：iOS PWA 冷启动时，页面早就用**旧缓存**的 JS 跑完了，SW 才在后台换成新版，
+        // 于是用户看到的一直是上一版的界面 —— 真机反馈「明明部署了新版，面板还显示旧文案」。
+        // 以前的办法是"彻底关掉再开两次"，太容易漏。这里在 controllerchange 时自动 reload 一次。
+        // ⚠️ 只在"当前没在播歌"时刷：正在放歌时刷新会打断音频，得不偿失（用户宁可用旧版听歌）。
+        if (!window.__swReloadBound) {
+            window.__swReloadBound = true;
+            navigator.serviceWorker.addEventListener('controllerchange', () => {
+                try {
+                    const ap = document.getElementById('audioPlayer');
+                    if (ap && ap.src && !ap.paused) {
+                        debugLog('[PWA] 新版本已就绪，但正在播放，暂不刷新');
+                        return;
+                    }
+                } catch (e) { /* 忽略 */ }
+                debugLog('[PWA] 检测到新版本已接管，自动刷新一次');
+                location.reload();
+            });
+        }
         return reg;
     } catch (e) {
         console.warn('[PWA] Service Worker 注册失败:', e);
