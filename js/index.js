@@ -8533,19 +8533,34 @@ async function playSong(song, options = {}) {
                 } catch (e) { console.warn('锁屏元数据预设失败:', e); }
             }
 
-            // ⚡️⚡️ 静音优先策略 ⚡️⚡️
-            // 浏览器自动播放策略只允许静音音频自动播放。
-            // 先静音播放，成功后再取消静音，确保自动播放成功。
+            // ⚡️⚡️ 静音优先策略（仅前台）⚡️⚡️
+            // 浏览器自动播放策略只允许静音音频自动播放，所以前台先静音播、成功后再取消静音。
+            // ⛔ 后台（锁屏切歌）绝对不能走这条：2026-12-08 真机实测（iPhone 14 Pro Max / iOS 26）
+            //    play 调2/成2/拒0 + playing 2 —— 播放其实成功了，但用户全程无声、锁屏控件还被系统摘掉。
+            //    原因是静音播放不被 iOS 计入「活跃媒体」，而且后台 setTimeout 被节流，
+            //    那句 muted=false 迟迟不执行，音频就一直静着。所以后台直接出声播，不做静音兜底。
+            const inBackground = document.visibilityState === 'hidden';
             try {
-                player.muted = true;
-                player.volume = safeVolume;
+                if (inBackground) {
+                    player.muted = false;
+                    player.volume = safeVolume;
+                } else {
+                    player.muted = true;
+                    player.volume = safeVolume;
+                }
                 if (window.__pwaDiagMark) window.__pwaDiagMark('playCalled');
                 await player.play();
                 if (window.__pwaDiagMark) window.__pwaDiagMark('playResolved');
-                console.log('静音播放成功，准备取消静音');
-                // 短暂延迟后取消静音
-                await new Promise(r => setTimeout(r, 100));
-                player.muted = false;
+                if (window.__pwaDiagMark) window.__pwaDiagMark(inBackground ? 'playBg' : 'playFg');
+                if (inBackground) {
+                    // 后台：立刻确保有声，不等任何定时器
+                    player.muted = false;
+                } else {
+                    console.log('静音播放成功，准备取消静音');
+                    // 短暂延迟后取消静音
+                    await new Promise(r => setTimeout(r, 100));
+                    player.muted = false;
+                }
                 // 个别浏览器在"取消静音"这一步会把音频停下，兜一手
                 if (player.paused && !player.ended && playInitiatedByUser) {
                     armResumeOnGesture();
@@ -9619,8 +9634,11 @@ function hideNotification() {
             '保活 启' + st.guardStart + '/停' + st.guardStop + '（活跃 ' + st.guardOnTicks + ' 秒）\n' +
             'tick ' + st.ticks + '（锁屏内 ' + st.hiddenTicks + '）\n' +
             'ended ' + st.ended + ' · playing ' + st.playing + ' · 出错 ' + st.playError + '\n' +
-            'play 调' + (st.playCalled || 0) + '/成' + (st.playResolved || 0) + '/拒' + (st.playRejected || 0) + '\n' +
-            '锁屏 ' + st.hiddenCount + ' 次 / 解锁 ' + st.visibleCount + ' 次';
+            'play 调' + (st.playCalled || 0) + '/成' + (st.playResolved || 0) + '/拒' + (st.playRejected || 0) +
+            '（后' + (st.playBg || 0) + '/前' + (st.playFg || 0) + '）\n' +
+            '锁屏 ' + st.hiddenCount + ' 次 / 解锁 ' + st.visibleCount + ' 次\n' +
+            '视口 ' + window.innerHeight + '/' + document.documentElement.clientHeight +
+            '/' + screen.height + '/' + (window.visualViewport ? Math.round(window.visualViewport.height) : 0);
     }
 
     function bump(name) {

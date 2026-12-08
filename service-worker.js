@@ -12,11 +12,10 @@ const CACHE_NAMES = {
     // v27: 调试台加「复制全部」（含 user-select 修复与胶囊自适应）；GD 通道修复（直连降级可自动恢复、
     //      试音质改串行、网易音频 https 直链优先）—— 改静态资源必须抬版本号，否则 cacheFirst 会一直发旧副本
     // v26: 封面取色再调——主色改取"封面占比最大的那种实际颜色"(有色像素按色相加权取众数,近黑白才回退中性);背景恢复成"有色中间调"(融入封面,不发灰不惨白),强调色仍固定可读明度
-    // v45: 治底部白条（iPhone 14 Pro Max / iOS 26 实测）：html 无背景是透明的、
-    //       body 只到 100dvh 不含 34px 安全区 ⇒ 那一截露出系统白底。
-    //       ① html 加深色兜底 ② .background-stage 用 100lvh 铺到含安全区的完整高度
-    //       ③ .playlist 底部 padding 加 env(safe-area-inset-bottom)
-    shell: 'solara-shell-v45',    // 应用壳（CSS, JS, HTML）
+    // v46: 后台切歌不再走静音兜底 —— 真机实测 play 成功但全程无声、锁屏控件被系统摘掉，
+    //       根因是静音播放不被 iOS 计入活跃媒体、且后台 setTimeout 被节流导致 muted 迟迟不恢复。
+    //       面板同时加「视口」一行（innerHeight/clientHeight/screen.height/vv），用于定位底部白条
+    shell: 'solara-shell-v46',    // 应用壳（CSS, JS, HTML）
     // v31: 酷狗取链预算 8s→3.5s、重试 4 圈→2 圈、连续 2 次取不到就提前换源
     // v32: 换源成功后把实际能播的源写回条目（source/id 一起换），下次点它不再先试旧源
     //      （实测 404 的歌要耗满 8s 才换源）+ SW 消息改走 event.ports[0]
