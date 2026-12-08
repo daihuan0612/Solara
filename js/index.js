@@ -8533,32 +8533,25 @@ async function playSong(song, options = {}) {
                 } catch (e) { console.warn('锁屏元数据预设失败:', e); }
             }
 
-            // ⚡️⚡️ 静音优先策略（仅前台）⚡️⚡️
-            // 浏览器自动播放策略只允许静音音频自动播放，所以前台先静音播、成功后再取消静音。
-            // ⛔ 后台（锁屏切歌）绝对不能走这条：2026-12-08 真机实测（iPhone 14 Pro Max / iOS 26）
-            //    play 调2/成2/拒0 + playing 2 —— 播放其实成功了，但用户全程无声、锁屏控件还被系统摘掉。
-            //    原因是静音播放不被 iOS 计入「活跃媒体」，而且后台 setTimeout 被节流，
-            //    那句 muted=false 迟迟不执行，音频就一直静着。所以后台直接出声播，不做静音兜底。
+            // ⚡️⚡️ 不再用静音兜底（2026-12-08 真机实测两轮后定调）⚡️⚡️
+            // 历史：原来「先静音播、成功后再取消静音」是为了绕过浏览器自动播放限制。
+            // 但真机数据证明这条路在后台是坏的：
+            //   · v44 实测 play 调2/成2/拒0 —— play() 本来就成功，根本不需要静音兜底；
+            //   · 静音播放不被 iOS 计入活跃媒体 ⇒ 锁屏控件被摘掉；
+            //   · 后台 setTimeout 被节流 ⇒ muted=false 迟迟不执行 ⇒ 用户全程无声。
+            // 所以这里直接出声播。自动播放被拒的情况由下面的 catch 兜（会转 armResumeOnGesture）。
+            // inBackground 仅用于打标记，不再影响是否静音。
             const inBackground = document.visibilityState === 'hidden';
             try {
-                if (inBackground) {
-                    player.muted = false;
-                    player.volume = safeVolume;
-                } else {
-                    player.muted = true;
-                    player.volume = safeVolume;
-                }
+                player.muted = false;
+                player.volume = safeVolume;
                 if (window.__pwaDiagMark) window.__pwaDiagMark('playCalled');
                 await player.play();
                 if (window.__pwaDiagMark) window.__pwaDiagMark('playResolved');
                 if (window.__pwaDiagMark) window.__pwaDiagMark(inBackground ? 'playBg' : 'playFg');
-                if (inBackground) {
-                    // 后台：立刻确保有声，不等任何定时器
-                    player.muted = false;
-                } else {
-                    console.log('静音播放成功，准备取消静音');
-                    // 短暂延迟后取消静音
-                    await new Promise(r => setTimeout(r, 100));
+                if (player.muted) {
+                    // 兜一手：任何路径下把静音关掉，并记录一次「还静着」
+                    if (window.__pwaDiagMark) window.__pwaDiagMark('wasMuted');
                     player.muted = false;
                 }
                 // 个别浏览器在"取消静音"这一步会把音频停下，兜一手
@@ -8603,15 +8596,10 @@ async function playSong(song, options = {}) {
             }
 
             // ⚡️⚡️ [核心修复 2] 延迟关闭守护进程 ⚡️⚡️
-            if (isIOSPWA && window.solaraAudioGuard) {
-                console.log('⏳ 守护进程将在 3 秒后退出...');
-                setTimeout(() => {
-                    if (!player.paused) {
-                        window.solaraAudioGuard.stop();
-                        console.log('🛑 守护进程安全退出');
-                    }
-                }, 3000);
-            }
+            // ⚠️ 这里原来有「播放成功后 3 秒主动 stop 保活」的逻辑，已删除（2026-12-08 真机实测）：
+            // stopGuard 停掉振荡器后 initGuard 又被挡在 audioCtx 上，音频会话断了就再也接不回来，
+            // 导致「第一首有声、第二首起全程无声、解锁才出声」。保活必须一直挂着。
+            // 只在真正离开（停止播放且已回前台）时才停，见 manageGuard。
 
             // 只在确实播起来时才补真封面，避免播放失败后锁屏显示一首没在放的歌
             if (!player.paused) setTimeout(() => updateMediaMetadataForLockScreen(song), 500);
@@ -9439,7 +9427,41 @@ function hideNotification() {
     
     // 初始化一个极低功耗的静音守护进程
     function initGuard() {
-        if (audioCtx) return;
+        // ⚠️ audioCtx 已存在时不能直接 return（2026-12-08 真机实测）：
+        // stopGuard 会把振荡器 stop() 并置 null，却不会销毁 audioCtx，
+        // 于是这里一 return，振荡器就再也起不来 —— 音频会话断掉，
+        // 表现就是「保活启N/停0、play 调4/成4 全成功、却全程无声」。
+        // 所以 audioCtx 在而振荡器不在时，必须把振荡器和 watchdog 重新接上。
+        if (audioCtx) {
+            try {
+                if (audioCtx.state === 'suspended') audioCtx.resume();
+                if (!oscillator) {
+                    const gainNode = audioCtx.createGain();
+                    oscillator = audioCtx.createOscillator();
+                    oscillator.type = 'sine';
+                    oscillator.frequency.value = 1;
+                    gainNode.gain.value = 0.000001;
+                    oscillator.connect(gainNode);
+                    gainNode.connect(audioCtx.destination);
+                    oscillator.start();
+                    console.log('🛡️ 振荡器已重新接上');
+                }
+                if (!guardInterval) {
+                    guardInterval = setInterval(() => {
+                        if (audioCtx && audioCtx.state === 'suspended') {
+                            audioCtx.resume().then(() => {
+                                console.log('🛡️ AudioContext 已恢复');
+                            }).catch(e => {
+                                console.warn('🛡️ 恢复 AudioContext 失败:', e);
+                            });
+                        }
+                    }, 10000);
+                }
+            } catch (error) {
+                console.error('🛡️ 重启保活失败:', error);
+            }
+            return;
+        }
         
         const AudioContext = window.AudioContext || window.webkitAudioContext;
         if (!AudioContext) return;
@@ -9506,16 +9528,15 @@ function hideNotification() {
                                dom.audioPlayer.src && 
                                !dom.audioPlayer.paused;
         
-        if (isLockScreen && !hasActiveAudio) {
-            // 锁屏且没有音乐播放时，启动守卫
-            if (!audioCtx) {
-                console.log('🛡️ 锁屏无音乐，启动音频保活');
-                initGuard();
-            }
-        } else {
-            // 有音乐播放或不在锁屏时，停止守卫
+        // ⚠️ 这里原来写反了（2026-12-08 真机实测）：旧逻辑是「锁屏且没在播才启动保活，其余一律 stop」，
+        // 于是锁屏正放着歌时反而把保活掐掉 —— 振荡器停、音频会话断、全程无声（play 却全是成功）。
+        // 正确语义：锁屏就要保活（不管在不在播）；回到前台且确实闲着时才停。
+        if (isLockScreen) {
+            if (!audioCtx || !oscillator) console.log('🛡️ 锁屏中，启动/恢复音频保活');
+            initGuard();
+        } else if (!hasActiveAudio) {
             if (audioCtx) {
-                console.log('🛡️ 有音乐播放/非锁屏，停止音频保活');
+                console.log('🛡️ 前台且空闲，停止音频保活');
                 stopGuard();
             }
         }
