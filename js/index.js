@@ -9440,7 +9440,7 @@ function hideNotification() {
                     oscillator = audioCtx.createOscillator();
                     oscillator.type = 'sine';
                     oscillator.frequency.value = 1;
-                    gainNode.gain.value = 0.000001;
+                    gainNode.gain.value = 0.001; // 0.000001 太低：真机实测 iOS 不认它占住音频会话
                     oscillator.connect(gainNode);
                     gainNode.connect(audioCtx.destination);
                     oscillator.start();
@@ -9476,7 +9476,7 @@ function hideNotification() {
             // 设置极低频率和增益 (人耳听不见，但硬件必须保持开启)
             oscillator.type = 'sine';
             oscillator.frequency.value = 1; // 1Hz 极低频
-            gainNode.gain.value = 0.000001; // 极低增益
+            gainNode.gain.value = 0.001; // 0.000001 太低：真机实测 iOS 不认它占住音频会话
             
             oscillator.connect(gainNode);
             gainNode.connect(audioCtx.destination);
@@ -9582,6 +9582,9 @@ function hideNotification() {
         status: () => ({
             isActive: !!audioCtx,
             contextState: audioCtx ? audioCtx.state : 'none',
+            // 振荡器是不是真在跑 + 它的时钟走没走 —— 用来区分「保活挂着但没出声」和「保活根本没跑」
+            oscRunning: !!oscillator,
+            contextTime: audioCtx ? Math.round(audioCtx.currentTime * 10) / 10 : 0,
             lockScreen: document.visibilityState === 'hidden',
             hasAudio: dom.audioPlayer ? !!dom.audioPlayer.src : false
         })
@@ -9659,7 +9662,23 @@ function hideNotification() {
             '（后' + (st.playBg || 0) + '/前' + (st.playFg || 0) + '）\n' +
             '锁屏 ' + st.hiddenCount + ' 次 / 解锁 ' + st.visibleCount + ' 次\n' +
             '视口 ' + window.innerHeight + '/' + document.documentElement.clientHeight +
-            '/' + screen.height + '/' + (window.visualViewport ? Math.round(window.visualViewport.height) : 0);
+            '/' + screen.height + '/' + (window.visualViewport ? Math.round(window.visualViewport.height) : 0) + '\n' +
+            guardLine();
+    }
+
+    // 保活实况：会话状态 + 振荡器跑没跑 + 音频元素自身的静音/音量
+    // 用来区分「保活挂着却没出声」「保活根本没跑」「被静音了」三种完全不同的病
+    function guardLine() {
+        let g = {};
+        try {
+            if (window.solaraAudioGuard && window.solaraAudioGuard.status) g = window.solaraAudioGuard.status();
+        } catch (e) { /* 忽略 */ }
+        const ap = document.getElementById('audioPlayer');
+        return '保活 ' + (g.contextState || 'none') +
+            ' 时' + (g.contextTime == null ? '?' : g.contextTime) +
+            ' 振' + (g.oscRunning ? 1 : 0) +
+            ' / 静音' + (ap ? (ap.muted ? 1 : 0) : '?') +
+            ' 音量' + (ap && typeof ap.volume === 'number' ? ap.volume.toFixed(2) : '?');
     }
 
     function bump(name) {
