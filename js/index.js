@@ -8117,6 +8117,9 @@ async function playSong(song, options = {}) {
         if (state._isPlayingSong) return false;
         state._isPlayingSong = true;
         state.currentSong = song;
+        // ⚡️ 留一份"最后在放的那首"：ended 之后 state.currentSong 可能被清掉，
+        //    而锁屏元数据要在这时补写（iOS 会把控件清成"未在播放"），没这份就无从补起。
+        state._lastSongMeta = song;
         const player = dom.audioPlayer;
         // 这一次播放是用户点的，还是页面自己恢复的？手势只有几秒寿命，
         // 必须在这里（刚点完）就记下来，后面取链完再判就过期了。
@@ -8150,6 +8153,10 @@ async function playSong(song, options = {}) {
         if (isIOSPWA && window.solaraAudioGuard) {
             window.solaraAudioGuard.stop();
         }
+
+        // ⚡️ 上一首 ended 时我们可能把元素切成了静音循环（用来顶住会话），
+        //    这里放下真音频前必须把 loop 关掉，否则整个歌会无限循环。
+        if (player.loop) player.loop = false;
         
         // 显示加载提示，并让播放键立刻进入「加载中」——取链要好几秒，
         // 这段时间按钮停在三角上会让人以为没点上，然后一直重复点。
@@ -8815,12 +8822,43 @@ function handleAudioError(event) {
 function autoPlayNext() {
     console.log('🔄 触发自动连播...');
 
-    // ⚡️ 2026-12-08 真机补：一首播完的瞬间，iOS 会把锁屏元数据清成「未在播放」，
-    // 而取下一首的直链还要几秒 —— 这几秒里控件就只剩个空壳（真机截图："控件没丢，但是没歌曲"）。
-    // 所以这里先用**当前这首**把元数据重新压上去，保住歌名与封面；
-    // 等下一首真的开始播，playSong 里会再覆盖成新歌。
+    // ⚡️⚡️ 2026-12-08 真机终局补丁：**用一段静音循环顶住会话，别让 <audio> 真的停下来**。
+    //   真机顺序（用户全程盯着看）：播完 → 控件变成空白 → **紧接着整个消失**。
+    //   原因：ended 之后 <audio> 停止，iOS 判定"该 app 没有音频在播" ⇒
+    //     ① 立刻把锁屏元数据清成"未在播放"；② 随后连控件一并收走。
+    //   这时再想 resume() 保活是无效的 —— 没有正在播放的媒体，iOS 不给会话。
+    //   ⇒ 唯一可靠的办法是让"在播"这件事**从头到尾没有断过**：
+    //     ended 的瞬间立刻把同一个 <audio> 切到一段**静音循环数据**继续播，
+    //     会话于是始终有效，控件与歌名都留着；等下一首直链取回来，playSong 再换回真音频。
+    //     （静音源是内联 data URI，不占网络、不占缓存，1 秒长度、loop 播放。）
+    // 静音源用**内联 WAV**（不是 mp4）：8kHz / 8bit / 单声道 / 0.05 秒 / 采样值恒 128 = 绝对静音。
+    // 444 字节，base64 592 字符，不占网络也不进缓存；配 loop 用，等于"一直在播但没声音"。
+    const SILENT_LOOP = 'data:audio/wav;base64,UklGRrQBAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YZABAACAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICA';
+
+    let lastKnownSong = state.currentSong || state._lastSongMeta || null;
+    const rewriteMeta = () => {
+        if (!lastKnownSong) return;
+        try { updateMediaMetadataForLockScreen(lastKnownSong); } catch (e) { /* 忽略 */ }
+    };
+
+    // ① 先把元数据补一遍，并按 iOS 清空的节奏再补两次
+    rewriteMeta();
+    setTimeout(rewriteMeta, 250);
+    setTimeout(rewriteMeta, 800);
+
+    // ② 关键：把 <audio> 切到静音循环，让"正在播放"这件事不断档
     try {
-        if (state.currentSong) updateMediaMetadataForLockScreen(state.currentSong);
+        const p = dom.audioPlayer;
+        if (p) {
+            p.src = SILENT_LOOP;
+            p.loop = true;
+            p.muted = false;
+            p.volume = 0.0001;   // 几乎无声，但保留一个有效音量，避免被判成静音播放
+            p.play().catch(() => { /* 后台可能被拒，交给下一首直接播放 */ });
+        }
+    } catch (e) { /* 忽略 */ }
+
+    try {
         if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'playing';
     } catch (e) { /* 忽略 */ }
 
