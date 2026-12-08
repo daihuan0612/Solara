@@ -12,6 +12,14 @@ const CACHE_NAMES = {
     // v27: 调试台加「复制全部」（含 user-select 修复与胶囊自适应）；GD 通道修复（直连降级可自动恢复、
     //      试音质改串行、网易音频 https 直链优先）—— 改静态资源必须抬版本号，否则 cacheFirst 会一直发旧副本
     // v26: 封面取色再调——主色改取"封面占比最大的那种实际颜色"(有色像素按色相加权取众数,近黑白才回退中性);背景恢复成"有色中间调"(融入封面,不发灰不惨白),强调色仍固定可读明度
+    // v56: 回退 v55 引入的"重建"灾难（真机读数：保活 suspended / 重建 38 / 退场 0 / 锁屏控件消失）。
+    //      根因：我加的「时钟停走就 close 重建」拿 suspended 状态下的 currentTime 当判据 ——
+    //      它本来就不走，于是每 5 秒判一次、每 5 秒重建一次，耗尽 iOS 同页 AudioContext 名额，
+    //      整个音频会话被搞坏，最终连锁屏控件都被摘掉。
+    //      三处回程：① initGuard 恢复 `if (audioCtx) return`（只复用不重建）；
+    //      ② guardInterval 恢复「只在 suspended 时 resume()，10 秒一次，绝不重建」；
+    //      ③ manageGuard 恢复原版语义（锁屏且没在播才起守卫，其余收守卫）。
+    //      "需要新建时新建得起来"仍由 stopGuard 的 close + 置 null 保证。
     // v55: 按最早实现（d37780a = "v7.4 Ghost Fix"）把播放段的完整节奏补齐：
     //      ① 静音优先策略：muted=true → play() → await 100ms → muted=false
     //         （v46 我以"play 本来就成功"删掉它，同时丢了"静音起步再放开音量"这个开通道动作）
@@ -47,7 +55,7 @@ const CACHE_NAMES = {
     //       默认 0.00001（只比原来高一档，不再一步跳 1000 倍）。
     //       面板双击换一档，面板底部显示当前档位 —— 省掉「改数字→部署→等 SW→再测」的来回。
     //       面板同时显示 ctxState / ctxTime / osc / muted / volume，一次看清是哪种无声。
-    shell: 'solara-shell-v55',    // 应用壳（CSS, JS, HTML）
+    shell: 'solara-shell-v56',    // 应用壳（CSS, JS, HTML）
     // v31: 酷狗取链预算 8s→3.5s、重试 4 圈→2 圈、连续 2 次取不到就提前换源
     // v32: 换源成功后把实际能播的源写回条目（source/id 一起换），下次点它不再先试旧源
     //      （实测 404 的歌要耗满 8s 才换源）+ SW 消息改走 event.ports[0]

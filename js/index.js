@@ -9521,9 +9521,6 @@ function hideNotification() {
     let guardInterval = null;
     // 保活增益节点提到模块级：面板要能在真机上现场切档位，不用反复装包
     let guardGain = null;
-    // 上次看到的 AudioContext 时钟。iOS 后台挂起时 state 仍是 running，
-    // 只有 currentTime 不再前进 —— 这是唯一可靠的"被挂起"判据。
-    let lastCtxTime = 0;
     // 可选增益档位（从小到大）。振荡器是 1Hz 次声波，人耳听不见，
     // 所以这里试的是「低到 iOS 不认」与「高到可能漏音」之间的分界，不是听感大小。
     const GUARD_GAINS = [0.000001, 0.00001, 0.0001, 0.001, 0.01];
@@ -9531,31 +9528,15 @@ function hideNotification() {
     
     // 初始化一个极低功耗的静音守护进程
     function initGuard() {
-        // ⚠️ audioCtx 已存在时不能直接 return（2026-12-08 真机实测）：
-        // stopGuard 会把振荡器 stop() 并置 null，却不会销毁 audioCtx，
-        // ⚠️ 关键（2026-12-08 扒回 fork 原始实现 + 真机读数后定论）：
-        // iOS 在后台会把 AudioContext 挂起 —— **state 仍然写着 running，但它的时钟不走了**
-        //（真机读数：保活活跃 1178 秒，ctxTime 只有 1，就是被挂起的铁证）。
-        // 所以不能靠 state 判断健康，只能靠时钟有没有前进（见下面的 guardInterval）。
-        // 挂起的上下文没法靠重建振荡器救活，必须整个 close() 掉重新建，等于重新申请一次会话。
-        // fork 过来的原始实现正是这么干的（本文件 :7832-7867 的旧 AudioGuard，stop 里直接 close）。
-        if (audioCtx) {
-            const clockMoved = audioCtx.currentTime - lastCtxTime > 0.5;
-            if (audioCtx.state === 'running' && oscillator && clockMoved) {
-                // 上下文健康、振荡器在、时钟在走 —— 直接复用，别乱重建（重建本身有代价）
-                lastCtxTime = audioCtx.currentTime;
-                return;
-            }
-            try {
-                if (guardInterval) { clearInterval(guardInterval); guardInterval = null; }
-                audioCtx.close();
-            } catch (error) {
-                /* 已关闭 / 不可关闭，忽略 */
-            }
-            audioCtx = null;
-            oscillator = null;
-            guardGain = null;
-        }
+        // 原版语义（d37780a）：**已有上下文就直接复用，绝不重建**。
+        // ⚠️ 2026-12-08 真机教训（我加的错）：这里曾写过「时钟停走 → close 重建」，
+        //    配合 guardInterval 每 5 秒判一次，真机读数直接爆出「重建 38」——
+        //    因为 suspended 状态下 currentTime 本来就不走，于是每轮都判成"被挂起"、每轮都重建；
+        //    而 iOS 对同一页面能创建的 AudioContext 数量有限制，反复重建会把整个音频会话搞坏，
+        //    最终连锁屏控件都被系统摘掉（真机现象：播完之后控件直接没了）。
+        //    ⇒ 重建这条路彻底删掉，回到原版：只复用，不重建。
+        //    "需要新建时一定新建得起来"由 stopGuard 的 close + 置 null 保证。
+        if (audioCtx) return;
         
         const AudioContext = window.AudioContext || window.webkitAudioContext;
         if (!AudioContext) return;
@@ -9579,28 +9560,19 @@ function hideNotification() {
             
             console.log('🛡️ 音频保活守卫已启动');
             
-            // 每 5 秒看一次时钟：iOS 挂起 AudioContext 时 state 还是 running，只有时钟会停。
-            // 抓到了就整个重建（close + new），这是唯一能把音频会话重新要回来的办法。
-            lastCtxTime = audioCtx.currentTime;
+            // 原版做法（d37780a）：每 10 秒看一眼，**只在 suspended 时尝试 resume()，从不重建**。
+            // ⚠️ 这里曾被改成"时钟停走就 close 重建"，是真机「重建 38」的来源：
+            //    suspended 时 currentTime 本来就不动，于是每轮都判成挂起、每轮重建，
+            //    最后把这页的音频会话名额耗尽、连锁屏控件都被摘掉。整段已回退。
             guardInterval = setInterval(() => {
-                if (!audioCtx) return;
-                const now = audioCtx.currentTime;
-                if (now - lastCtxTime < 0.5) {
-                    // 5 秒内时钟前进不足半秒 ⇒ 被挂起了
-                    console.log('🛡️ 检测到 AudioContext 被挂起（时钟停滞），重建');
-                    if (window.__pwaDiagMark) window.__pwaDiagMark('ctxStalled');
-                    try {
-                        if (guardInterval) { clearInterval(guardInterval); guardInterval = null; }
-                        audioCtx.close();
-                    } catch (e) { /* 忽略 */ }
-                    audioCtx = null;
-                    oscillator = null;
-                    guardGain = null;
-                    initGuard();   // 立即重建一个新的
-                    return;
+                if (audioCtx && audioCtx.state === 'suspended') {
+                    audioCtx.resume().then(() => {
+                        console.log('🛡️ AudioContext 已恢复');
+                    }).catch(e => {
+                        console.warn('🛡️ 恢复 AudioContext 失败:', e);
+                    });
                 }
-                lastCtxTime = now;
-            }, 5000);
+            }, 10000);
             
         } catch (error) {
             console.error('🛡️ 音频保活守卫启动失败:', error);
@@ -9645,21 +9617,23 @@ function hideNotification() {
     function manageGuard() {
         const isLockScreen = document.visibilityState === 'hidden';
         // ⚠️ 取链/缓冲期间 audioPlayer.paused 为 true，**且首播时 src 可能还是空的**，
-        // 所以 pendingPlay 必须独立于 src 判定，否则切歌那一下会被判成"没在播"、
-        // 保活正好在最需要的时刻被关掉（这条来自 fork 后 5a6f328 的修正）
+        // 所以 pendingPlay 必须独立于 src 判定，否则切歌那一下会被判成"没在播"
         const hasActiveAudio = !!dom.audioPlayer &&
                                ((dom.audioPlayer.src && !dom.audioPlayer.paused) ||
                                 state.pendingPlay === true);
-        
-        // ⚠️ 这里原来写反了（2026-12-08 真机实测）：旧逻辑是「锁屏且没在播才启动保活，其余一律 stop」，
-        // 于是锁屏正放着歌时反而把保活掐掉 —— 振荡器停、音频会话断、全程无声（play 却全是成功）。
-        // 正确语义：锁屏就要保活（不管在不在播）；回到前台且确实闲着时才停。
-        if (isLockScreen) {
-            if (!audioCtx || !oscillator) console.log('🛡️ 锁屏中，启动/恢复音频保活');
-            initGuard();
-        } else if (!hasActiveAudio) {
+
+        // ⚠️ 2026-12-08 回程：这里曾被 v47 改成「锁屏就保活（不管在不在播）」，
+        // 理由是"旧逻辑写反了"。但对照真机数据（保活启13/停0、重建 38、控制链路全乱）证明
+        // 那个"改法"是在错误的前提下越走越远 —— 原版 d37780a 的语义是：
+        //   锁屏且没在播 → 起守卫（切歌空档正是这个时刻：ended 后 1.5s 会走到这里）
+        //   其余 → 收守卫（播起来后 <audio> 自己占着会话，守卫没必要，且 playSong 3 秒后也会停它）
+        // 这次原样回到原版，不再自作聪明。
+        if (isLockScreen && !hasActiveAudio) {
+            if (!audioCtx) {
+                initGuard();
+            }
+        } else {
             if (audioCtx) {
-                console.log('🛡️ 前台且空闲，停止音频保活');
                 stopGuard();
             }
         }
