@@ -1368,18 +1368,30 @@ const API_XIMA = {
     },
 
     // 获取专辑内所有免费音轨
-    getAlbumTracks: async (keyword, albumIndex) => {
+    // 返回值三种情况，调用方必须分开对待：
+    //   数组（可能为空） = 接口正常，空数组就是"真的一条免费都没有"；
+    //   null             = 两次都没拉到（超时 / 非 200 / 格式异常）⇒ 该提示"再点一次"，别当成"没内容"。
+    // 以前任何异常都 return []，网络抖一下用户就看到"该专辑暂无免费内容"，再点一次又出来 20 集。
+    getAlbumTracks: async (keyword, albumIndex, options = {}) => {
         const url = `${API_XIMA.baseUrl}?key=${API_XIMA.key}&msg=${encodeURIComponent(keyword)}&n=${albumIndex}&g=50`;
+        // 钳成有限整数：Number(Infinity) 会让 attempt <= attempts 永远成立（死循环），
+        // 小数（2.5）会因 <= 比较多跑一次，都要挡掉。
+        const attempts = Math.min(Math.max(1, Math.floor(Number(options.attempts)) || 2), 10);
+        let lastError = null;
 
-        try {
-            debugLog(`[喜马拉雅API] 获取专辑音轨列表: ${url}`);
-            const response = await fetchWithTimeout(url, {}, 5000);
+        for (let attempt = 1; attempt <= attempts; attempt++) {
+            try {
+                debugLog(`[喜马拉雅API] 获取专辑音轨列表(第${attempt}/${attempts}次): ${url}`);
+                // 5s 对手机网络太紧（喜马拉雅接口本身就慢），放宽到 8s
+                const response = await fetchWithTimeout(url, {}, 8000);
 
-            if (!response.ok) throw new Error(`请求失败: ${response.status}`);
+                if (!response.ok) throw new Error(`请求失败: ${response.status}`);
 
-            const data = await response.json();
+                const data = await response.json();
+                if (data.code !== 200 || !data.data || !Array.isArray(data.data.audioList)) {
+                    throw new Error(`返回格式异常: code=${data && data.code}`);
+                }
 
-            if (data.code === 200 && data.data && Array.isArray(data.data.audioList)) {
                 const filteredTracks = data.data.audioList.filter(t => !(/【视频】/.test(t.title || "")));
                 const videoCount = data.data.audioList.length - filteredTracks.length;
                 if (videoCount > 0) {
@@ -1403,13 +1415,17 @@ const API_XIMA = {
                     }));
                 debugLog(`[喜马拉雅API] 专辑共 ${tracks.length} 个免费音轨`);
                 return tracks;
+            } catch (error) {
+                lastError = error;
+                debugLog(`[喜马拉雅API] 第${attempt}次获取专辑音轨失败: ${error.message}`);
+                if (attempt < attempts) {
+                    await new Promise((resolve) => setTimeout(resolve, 600));
+                }
             }
-
-            return [];
-        } catch (error) {
-            debugLog(`[喜马拉雅API] 获取专辑音轨列表错误: ${error.message}`);
-            return [];
         }
+
+        debugLog(`[喜马拉雅API] 专辑音轨 ${attempts} 次都没拉到: ${lastError && lastError.message}`);
+        return null;
     },
 };
 
@@ -6317,7 +6333,8 @@ async function importSelectedSearchResults(target = "playlist") {
                 const albumIndex = parseInt(parts[1], 10);
                 if (!isNaN(albumIndex)) {
                     const tracks = await API_XIMA.getAlbumTracks(keyword, albumIndex);
-                    if (tracks.length > 0) {
+                    // 可能返回 null（没拉到）：当成"展不开"处理，把专辑本身加进去兜底
+                    if (Array.isArray(tracks) && tracks.length > 0) {
                         expandedSongs.push(...tracks);
                         continue;
                     }
@@ -6654,6 +6671,16 @@ async function showXimaAlbumTracks(album) {
 
     // 拉取音轨
     const tracks = await API_XIMA.getAlbumTracks(keyword, albumIndex);
+
+    // null = 两次都没拉到（超时 / 接口报错）。不能把它说成"没有免费内容"，
+    // 否则用户会以为这个专辑不行，而再点一次往往就出来了（实测现象）。
+    if (!Array.isArray(tracks)) {
+        state.ximaAlbumView = null;
+        state.ximaBackResults = [];
+        showNotification("专辑音轨没加载出来（网络或接口超时），再点一次试试", "warning");
+        return;
+    }
+
     if (tracks.length === 0) {
         showNotification("该专辑暂无免费内容", "info");
         state.ximaAlbumView = null;
