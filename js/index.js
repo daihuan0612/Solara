@@ -8516,13 +8516,32 @@ async function playSong(song, options = {}) {
             updatePlayPauseButton();
             if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'playing';
 
+            // ⚡️ 锁屏元数据必须【同步】且【早于】play() 设置（2026-12-08 真机实测）⚡️
+            // iOS 在后台会把 play() 挂起很久、甚至一直不返回；原来这行写在 play() 成功之后，
+            // 后台切歌时永远执行不到，表现就是「播完控件空掉、歌名不换」。
+            // 两条坑都踩过：用 setTimeout 会排到 play() 之后；调下面那个 async 函数会卡在
+            // 它内部的 await 取封面上。所以这里只用已知字段同步设一个立刻生效的，
+            // 真封面交给末尾 500ms 那次（仅在确实播起来时才补）。
+            if ('mediaSession' in navigator) {
+                try {
+                    navigator.mediaSession.metadata = new MediaMetadata({
+                        title: song.name || '未知歌曲',
+                        artist: Array.isArray(song.artist) ? song.artist.join(', ') : (song.artist || '未知艺术家'),
+                        album: song.album || '',
+                        artwork: [{ src: window.location.origin + '/favicon.png', sizes: '512x512', type: 'image/png' }]
+                    });
+                } catch (e) { console.warn('锁屏元数据预设失败:', e); }
+            }
+
             // ⚡️⚡️ 静音优先策略 ⚡️⚡️
             // 浏览器自动播放策略只允许静音音频自动播放。
             // 先静音播放，成功后再取消静音，确保自动播放成功。
             try {
                 player.muted = true;
                 player.volume = safeVolume;
+                if (window.__pwaDiagMark) window.__pwaDiagMark('playCalled');
                 await player.play();
+                if (window.__pwaDiagMark) window.__pwaDiagMark('playResolved');
                 console.log('静音播放成功，准备取消静音');
                 // 短暂延迟后取消静音
                 await new Promise(r => setTimeout(r, 100));
@@ -8533,11 +8552,14 @@ async function playSong(song, options = {}) {
                     showNotification("点击页面任意处继续播放", "error", 6000);
                 }
             } catch (error) {
+                if (window.__pwaDiagMark) window.__pwaDiagMark('playRejected');
                 console.warn('静音播放也失败了:', error);
                 // 最后手段：直接尝试一次
                 try {
                     await player.play();
+                    if (window.__pwaDiagMark) window.__pwaDiagMark('playFallbackOk');
                 } catch (e) {
+                    if (window.__pwaDiagMark) window.__pwaDiagMark('playFallbackFail');
                     console.error('自动播放彻底失败:', e);
                     state.isPlaying = false;
                     endPlayIntent();
@@ -8576,7 +8598,8 @@ async function playSong(song, options = {}) {
                 }, 3000);
             }
 
-            setTimeout(() => updateMediaMetadataForLockScreen(song), 500);
+            // 只在确实播起来时才补真封面，避免播放失败后锁屏显示一首没在放的歌
+            if (!player.paused) setTimeout(() => updateMediaMetadataForLockScreen(song), 500);
 
         } else {
             state.isPlaying = false;
@@ -9566,6 +9589,15 @@ function hideNotification() {
 
     let saveAt = 0;
     let guardOn = false;
+
+    // 供业务代码埋点（playSong 里调用）。未 boot 时也能安全调用：
+    // render/save 是函数声明，会提升；bodyEl 为 null 时 render 自己会返回。
+    window.__pwaDiagMark = function (name) {
+        if (typeof name !== 'string') return;
+        st[name] = (st[name] || 0) + 1;
+        render();
+        save(true);
+    };
     function save(force) {
         const now = Date.now();
         if (!force && now - saveAt < 5000) return;
@@ -9587,6 +9619,7 @@ function hideNotification() {
             '保活 启' + st.guardStart + '/停' + st.guardStop + '（活跃 ' + st.guardOnTicks + ' 秒）\n' +
             'tick ' + st.ticks + '（锁屏内 ' + st.hiddenTicks + '）\n' +
             'ended ' + st.ended + ' · playing ' + st.playing + ' · 出错 ' + st.playError + '\n' +
+            'play 调' + (st.playCalled || 0) + '/成' + (st.playResolved || 0) + '/拒' + (st.playRejected || 0) + '\n' +
             '锁屏 ' + st.hiddenCount + ' 次 / 解锁 ' + st.visibleCount + ' 次';
     }
 
