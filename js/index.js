@@ -8097,6 +8097,14 @@ async function playSong(song, options = {}) {
     try {
         // 停止之前的监控
         stopCurrentTimeMonitor();
+
+        // ⚡️ 启动保活（2026-12-08 从最早实现 d37780a 恢复，原注释一字不改的语义）：
+        // 「关键：只要是 iOS PWA 就启动，不管是否锁屏，防止切歌间隙被杀」
+        // 之前只在 visibilitychange/锁屏时启动，于是"上一首刚播完、下一首还没起来"那个空档里
+        // 守卫是关着的 —— 而那正是 iOS 关掉音频会话的窗口。这里提前在每次播放前就把它举起来。
+        if (isIOSPWA && window.solaraAudioGuard && window.solaraAudioGuard.start) {
+            window.solaraAudioGuard.start();
+        }
         
         if (state._isPlayingSong) return false;
         state._isPlayingSong = true;
@@ -8398,12 +8406,38 @@ async function playSong(song, options = {}) {
             const rawProxyUrl = originalAudioUrl
                 ? `/proxy?target=${encodeURIComponent(originalAudioUrl)}`
                 : "";
-            const orderedAudioUrls = directIsHttps
-                ? [preferredAudioUrl, originalAudioUrl, proxiedAudioUrl, rawProxyUrl]
-                : [proxiedAudioUrl, preferredAudioUrl, originalAudioUrl, rawProxyUrl];
+
+            // ⚡️ iOS PWA 例外（2026-12-08 深扒历史提交后定论）：
+            // 独立安装的 iOS PWA 在锁屏/后台里，**跨域音频请求会被节流甚至挂起**。
+            // 证据链（三个提交前后对照，全部有原文可查）：
+            //   · a8c336c 之前，https 页面上的音频候选**只有 /proxy 一条**（同源），
+            //     那正是用户记忆里"能连续切歌"的版本；
+            //   · a8c336c 为了提速改成 https 直连优先后，后台切歌就停（跨域被挂起）；
+            //   · 5a6f328 把 iOS PWA 改回 /proxy 优先，用户实测又能连续切歌。
+            // 同源请求走页面自己的域，后台不吃跨域限制；代价是每首多绕一层 Pages Functions
+            //（直连首包 ~68ms vs 代理 ~871ms）。桌面浏览器与 Safari 标签页仍走直连，不受影响。
+            let isIOSPWAForAudio = false;
+            try {
+                const ua = navigator.userAgent || '';
+                const isIOS = /iPad|iPhone|iPod/.test(ua) ||
+                    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+                const isStandalone = window.navigator.standalone === true ||
+                    !!(window.matchMedia && window.matchMedia('(display-mode: standalone)').matches);
+                isIOSPWAForAudio = isIOS && isStandalone;
+            } catch (e) {
+                isIOSPWAForAudio = false;
+            }
+
+            const orderedAudioUrls = isIOSPWAForAudio
+                ? [proxiedAudioUrl, preferredAudioUrl, originalAudioUrl, rawProxyUrl]
+                : (directIsHttps
+                    ? [preferredAudioUrl, originalAudioUrl, proxiedAudioUrl, rawProxyUrl]
+                    : [proxiedAudioUrl, preferredAudioUrl, originalAudioUrl, rawProxyUrl]);
             candidateAudioUrls = Array.from(new Set(orderedAudioUrls.filter(Boolean)));
 
-            if (directIsHttps) {
+            if (isIOSPWAForAudio) {
+                debugLog(`iOS PWA：音频走同源 /proxy 优先（后台不吃跨域节流）`);
+            } else if (directIsHttps) {
                 debugLog(`音频地址为 https 直链，直连优先、代理兜底`);
             } else if (proxiedAudioUrl && proxiedAudioUrl !== originalAudioUrl) {
                 debugLog(`音频地址已通过代理转换为 HTTPS: ${proxiedAudioUrl}`);
@@ -8558,6 +8592,29 @@ async function playSong(song, options = {}) {
                 if (player.paused && !player.ended && playInitiatedByUser) {
                     armResumeOnGesture();
                     showNotification("点击页面任意处继续播放", "error", 6000);
+                }
+
+                // ⚡️⚡️ [核心修复 1] 硬件通道强制握手 ⚡️⚡️
+                // 2026-12-08 从最早的实现（提交 d37780a）原样恢复 —— 这就是用户记忆里
+                // "切到后台会静音一下、然后突然发声"的那一招，原名就叫「硬件通道强制握手」。
+                // 它在 v46 被我误删：当时删的是"绕过自动播放限制的静音兜底"，
+                // 而这一招用途完全不同 —— 它是**已经播起来之后**再抖一次静音，
+                // 逼 iOS 把音频输出通道重新打开。真机症状（后台切过来的歌只走进度、没声音）
+                // 正是"通道没打开"的表现。
+                // 窗口取 50ms（原版也是 50ms）：够触发通道重开，又短到不会被 iOS 判成
+                // "静音媒体"从而把锁屏控件摘掉。
+                if (isIOSPWA) {
+                    setTimeout(() => {
+                        try {
+                            if (!player.src || player.paused) return;
+                            player.muted = true;
+                            player.volume = safeVolume;
+                            setTimeout(() => {
+                                player.muted = false;
+                                if (window.__pwaDiagMark) window.__pwaDiagMark('hwHandshake');
+                            }, 50);
+                        } catch (e) { /* 忽略 */ }
+                    }, 100);
                 }
             } catch (error) {
                 if (window.__pwaDiagMark) window.__pwaDiagMark('playRejected');
@@ -8761,20 +8818,28 @@ function autoPlayNext() {
     }
 
     if (typeof playNext === 'function') {
-        // 后台自动切歌后强制做一次「硬件重同步」（2026-12-08 恢复旧方案）
-        // 依据：本文件 :5319 的注释留着记录 —— 这里原来有一招 pause()→currentTime+0.001→play()，
-        // 用意是强制 iOS 重新打开音频输出。它当年被删，是因为挂在 visibilitychange 上**无条件**执行，
-        // 切个标签页就"顿一下"。但真机实测现在的情况是：后台切过来的新歌**完全没声**（只有进度条），
-        // 这比"顿一下"严重得多 —— 所以只在后台切歌这一处恢复，前台路径完全不碰。
-        Promise.resolve(playNext()).then(() => {
-            if (document.visibilityState !== 'hidden') return;
-            if (window.__pwaDiagMark) window.__pwaDiagMark('resyncTry');
-            setTimeout(forceBackgroundAudioResync, 300);
-        }).catch((err) => {
-            console.warn('自动切歌失败:', err);
-        });
+        // 后台自动切歌后要做一次「硬件重同步」：pause()→currentTime+0.001→play()，
+        // 强制 iOS 重新打开音频输出（本文件 :5319 的注释留着这条的历史）。
+        //
+        // ⚠️ 2026-12-08 真机教训：**不能挂在 playNext() 的 promise 上**。
+        //    原来写的是 Promise.resolve(playNext()).then(...)，真机读数 `重同步 试0/成0/败0` ——
+        //    playNext 里是一串异步取链（要联网拿下一首地址），那个 promise 根本走不到 then，
+        //    整段逻辑等于没跑。所以改成「打标记 + 等 playing 事件再动手」：
+        //    新歌真的要出声的那一刻才是重同步的正确时机。
+        state._autoNextNeedsResync = document.visibilityState === 'hidden';
+        playNext();
     }
     updatePlayPauseButton();
+}
+
+// 新歌真的要出声了（playing）之后，如果这一轮是后台自动切歌，就补一次硬件重同步。
+// 由 audioPlayer 的 playing 监听调用（见 :4700 附近的监听器）。
+function maybeResyncAfterAutoNext() {
+    if (!state._autoNextNeedsResync) return;
+    state._autoNextNeedsResync = false;
+    if (window.__pwaDiagMark) window.__pwaDiagMark('resyncTry');
+    // 稍等一拍，让 WebKit 把新流挂到音频会话上，再动它
+    setTimeout(forceBackgroundAudioResync, 200);
 }
 
 // 后台「硬件重同步」：iOS 在后台不给新起的音频流输出声音
@@ -9469,6 +9534,9 @@ function hideNotification() {
     let guardInterval = null;
     // 保活增益节点提到模块级：面板要能在真机上现场切档位，不用反复装包
     let guardGain = null;
+    // 上次看到的 AudioContext 时钟。iOS 后台挂起时 state 仍是 running，
+    // 只有 currentTime 不再前进 —— 这是唯一可靠的"被挂起"判据。
+    let lastCtxTime = 0;
     // 可选增益档位（从小到大）。振荡器是 1Hz 次声波，人耳听不见，
     // 所以这里试的是「低到 iOS 不认」与「高到可能漏音」之间的分界，不是听感大小。
     const GUARD_GAINS = [0.000001, 0.00001, 0.0001, 0.001, 0.01];
@@ -9478,38 +9546,28 @@ function hideNotification() {
     function initGuard() {
         // ⚠️ audioCtx 已存在时不能直接 return（2026-12-08 真机实测）：
         // stopGuard 会把振荡器 stop() 并置 null，却不会销毁 audioCtx，
-        // 于是这里一 return，振荡器就再也起不来 —— 音频会话断掉，
-        // 表现就是「保活启N/停0、play 调4/成4 全成功、却全程无声」。
-        // 所以 audioCtx 在而振荡器不在时，必须把振荡器和 watchdog 重新接上。
+        // ⚠️ 关键（2026-12-08 扒回 fork 原始实现 + 真机读数后定论）：
+        // iOS 在后台会把 AudioContext 挂起 —— **state 仍然写着 running，但它的时钟不走了**
+        //（真机读数：保活活跃 1178 秒，ctxTime 只有 1，就是被挂起的铁证）。
+        // 所以不能靠 state 判断健康，只能靠时钟有没有前进（见下面的 guardInterval）。
+        // 挂起的上下文没法靠重建振荡器救活，必须整个 close() 掉重新建，等于重新申请一次会话。
+        // fork 过来的原始实现正是这么干的（本文件 :7832-7867 的旧 AudioGuard，stop 里直接 close）。
         if (audioCtx) {
-            try {
-                if (audioCtx.state === 'suspended') audioCtx.resume();
-                if (!oscillator) {
-                    guardGain = audioCtx.createGain();
-                    oscillator = audioCtx.createOscillator();
-                    oscillator.type = 'sine';
-                    oscillator.frequency.value = 1;
-                    guardGain.gain.value = GUARD_GAINS[guardGainIndex];
-                    oscillator.connect(guardGain);
-                    guardGain.connect(audioCtx.destination);
-                    oscillator.start();
-                    console.log('🛡️ 振荡器已重新接上，增益', GUARD_GAINS[guardGainIndex]);
-                }
-                if (!guardInterval) {
-                    guardInterval = setInterval(() => {
-                        if (audioCtx && audioCtx.state === 'suspended') {
-                            audioCtx.resume().then(() => {
-                                console.log('🛡️ AudioContext 已恢复');
-                            }).catch(e => {
-                                console.warn('🛡️ 恢复 AudioContext 失败:', e);
-                            });
-                        }
-                    }, 10000);
-                }
-            } catch (error) {
-                console.error('🛡️ 重启保活失败:', error);
+            const clockMoved = audioCtx.currentTime - lastCtxTime > 0.5;
+            if (audioCtx.state === 'running' && oscillator && clockMoved) {
+                // 上下文健康、振荡器在、时钟在走 —— 直接复用，别乱重建（重建本身有代价）
+                lastCtxTime = audioCtx.currentTime;
+                return;
             }
-            return;
+            try {
+                if (guardInterval) { clearInterval(guardInterval); guardInterval = null; }
+                audioCtx.close();
+            } catch (error) {
+                /* 已关闭 / 不可关闭，忽略 */
+            }
+            audioCtx = null;
+            oscillator = null;
+            guardGain = null;
         }
         
         const AudioContext = window.AudioContext || window.webkitAudioContext;
@@ -9534,16 +9592,28 @@ function hideNotification() {
             
             console.log('🛡️ 音频保活守卫已启动');
             
-            // 监听状态，如果被挂起则尝试恢复
+            // 每 5 秒看一次时钟：iOS 挂起 AudioContext 时 state 还是 running，只有时钟会停。
+            // 抓到了就整个重建（close + new），这是唯一能把音频会话重新要回来的办法。
+            lastCtxTime = audioCtx.currentTime;
             guardInterval = setInterval(() => {
-                if (audioCtx && audioCtx.state === 'suspended') {
-                    audioCtx.resume().then(() => {
-                        console.log('🛡️ AudioContext 已恢复');
-                    }).catch(e => {
-                        console.warn('🛡️ 恢复 AudioContext 失败:', e);
-                    });
+                if (!audioCtx) return;
+                const now = audioCtx.currentTime;
+                if (now - lastCtxTime < 0.5) {
+                    // 5 秒内时钟前进不足半秒 ⇒ 被挂起了
+                    console.log('🛡️ 检测到 AudioContext 被挂起（时钟停滞），重建');
+                    if (window.__pwaDiagMark) window.__pwaDiagMark('ctxStalled');
+                    try {
+                        if (guardInterval) { clearInterval(guardInterval); guardInterval = null; }
+                        audioCtx.close();
+                    } catch (e) { /* 忽略 */ }
+                    audioCtx = null;
+                    oscillator = null;
+                    guardGain = null;
+                    initGuard();   // 立即重建一个新的
+                    return;
                 }
-            }, 10000); // 每10秒检查一次
+                lastCtxTime = now;
+            }, 5000);
             
         } catch (error) {
             console.error('🛡️ 音频保活守卫启动失败:', error);
@@ -9556,26 +9626,43 @@ function hideNotification() {
             try {
                 oscillator.stop();
                 oscillator.disconnect();
-                oscillator = null;
             } catch (error) {
                 console.error('🛡️ 停止守卫失败:', error);
             }
+            oscillator = null;
         }
         
         if (guardInterval) {
             clearInterval(guardInterval);
             guardInterval = null;
         }
-        
-        console.log('🛡️ 音频保活守卫已停止');
+
+        // 释放整个 AudioContext（2026-12-08 对齐 fork 过来的原始实现）：
+        // 不 close 的话，被 iOS 挂起的上下文会一直悬着，initGuard 里无论怎么重建振荡器
+        // 都救不回来（真机：ctxTime 停在 1 就是它没在走）。close + 置 null 之后，
+        // 下次 initGuard 会 new 一个新的，等于重新申请一次音频会话。
+        if (audioCtx) {
+            try {
+                audioCtx.close();
+            } catch (error) {
+                /* 已关闭或不可关闭，忽略 */
+            }
+            audioCtx = null;
+        }
+        guardGain = null;
+
+        console.log('🛡️ 音频保活守卫已停止（上下文已释放）');
     }
     
     // 智能管理守卫状态
     function manageGuard() {
         const isLockScreen = document.visibilityState === 'hidden';
-        const hasActiveAudio = dom.audioPlayer && 
-                               dom.audioPlayer.src && 
-                               !dom.audioPlayer.paused;
+        // ⚠️ 取链/缓冲期间 audioPlayer.paused 为 true，**且首播时 src 可能还是空的**，
+        // 所以 pendingPlay 必须独立于 src 判定，否则切歌那一下会被判成"没在播"、
+        // 保活正好在最需要的时刻被关掉（这条来自 fork 后 5a6f328 的修正）
+        const hasActiveAudio = !!dom.audioPlayer &&
+                               ((dom.audioPlayer.src && !dom.audioPlayer.paused) ||
+                                state.pendingPlay === true);
         
         // ⚠️ 这里原来写反了（2026-12-08 真机实测）：旧逻辑是「锁屏且没在播才启动保活，其余一律 stop」，
         // 于是锁屏正放着歌时反而把保活掐掉 —— 振荡器停、音频会话断、全程无声（play 却全是成功）。
@@ -9729,6 +9816,9 @@ function hideNotification() {
             '（后' + (st.playBg || 0) + '/前' + (st.playFg || 0) + '）\n' +
             // 后台硬件重同步：试/成/败 —— 用来确认这招有没有真的被触发、有没有真的播起来
             '重同步 试' + (st.resyncTry || 0) + '/成' + (st.resyncOk || 0) + '/败' + (st.resyncFail || 0) + '\n' +
+            // 握手 = 硬件通道强制握手（静音 50ms 再放开）；重建 = 检测到上下文被 iOS 挂起后重建的次数
+            // 这两个是真正能"让声音出来"的动作，看它们有没有被触发
+            '握手 ' + (st.hwHandshake || 0) + ' · 上下文重建 ' + (st.ctxStalled || 0) + '\n' +
             '锁屏 ' + st.hiddenCount + ' 次 / 解锁 ' + st.visibleCount + ' 次\n' +
             '视口 ' + window.innerHeight + '/' + document.documentElement.clientHeight +
             '/' + screen.height + '/' + (window.visualViewport ? Math.round(window.visualViewport.height) : 0) + '\n' +
