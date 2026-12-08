@@ -9749,7 +9749,7 @@ function hideNotification() {
             ' / 静音' + (ap ? (ap.muted ? 1 : 0) : '?') +
             ' 音量' + (ap && typeof ap.volume === 'number' ? ap.volume.toFixed(2) : '?') + '\n' +
             '增益 ' + (g.gain == null ? '?' : g.gain) +
-            '（' + ((g.gainIndex == null ? 0 : g.gainIndex) + 1) + '/5）双击面板换一档';
+            '（' + ((g.gainIndex == null ? 0 : g.gainIndex) + 1) + '/5）点下面按钮换档';
     }
 
     function bump(name) {
@@ -9813,17 +9813,34 @@ function hideNotification() {
             collapsed = !collapsed;
             render();
         });
-        // 双击切保活增益档位：真机现场比对哪一档能让 iOS 认下音频会话，
-        // 省掉「改一个数字→commit→部署→等 SW→再测」的来回（一轮一轮太慢）
-        panel.addEventListener('dblclick', function (ev) {
-            ev.stopPropagation();
+        // 保活增益换档按钮（2026-12-08 修正）：原本想用面板双击切换，但 iOS 上双击被
+        // "双击缩放"手势吞掉，事件根本传不到页面（真机反馈：双击没反应）。改成明确按钮。
+        // 按钮挂在 panel 上而不是 bodyEl 里，所以每次 render() 重写文本不会把它清掉。
+        const gainBtn = document.createElement('div');
+        gainBtn.id = 'pwa-diag-gain';
+        gainBtn.style.cssText =
+            'margin-top:5px;padding:4px 8px;border-radius:6px;text-align:center;' +
+            'background:rgba(255,255,255,0.26);cursor:pointer';
+        gainBtn.textContent = '换保活档位';
+        gainBtn.addEventListener('click', function (ev) {
+            ev.stopPropagation();   // 别让面板的折叠逻辑吃到这一下
+            ev.preventDefault();
             try {
-                if (window.solaraAudioGuard && window.solaraAudioGuard.nextGain) {
-                    window.solaraAudioGuard.nextGain();
-                    render();
+                if (window.solaraAudioGuard && window.solaraAudioGuard.status) {
+                    const before = window.solaraAudioGuard.status().gain;
+                    const v = window.solaraAudioGuard.nextGain
+                        ? window.solaraAudioGuard.nextGain()
+                        : null;
+                    console.log('换档:', before, '->', v);
+                } else {
+                    console.warn('保活守卫未就绪，换档无效');
                 }
-            } catch (e) { /* 忽略 */ }
+                render();
+            } catch (e) {
+                console.warn('换档失败:', e);
+            }
         });
+        panel.appendChild(gainBtn);
         document.body.appendChild(panel);
         render();
 
