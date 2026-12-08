@@ -9581,6 +9581,14 @@ function hideNotification() {
     
     // 停止守卫
     function stopGuard() {
+        // ⚠️ 原版 AudioGuard.stop() 的第一行就是 `if (!this.isActive) return;`，
+        // 我这份漏掉了这条守卫（2026-12-08 真机踩到）：
+        // 少了它，每次 manageGuard 判到"正在播、不需要守卫"都会再走一遍 stopGuard，
+        // 而下面会 audioCtx.close() —— 在 iOS 上关掉 AudioContext 会打断正在播放的音频，
+        // 真机现象就是「播了一半突然自动暂停、按播放没反应、控件闪白，解锁后才恢复」。
+        // 补回来：已经全空就当作已停，直接返回。
+        if (!audioCtx && !oscillator && !guardInterval) return;
+
         if (oscillator) {
             try {
                 oscillator.stop();
