@@ -4080,6 +4080,93 @@ function stopCurrentTimeMonitor() {
     }
 }
 
+// 妖狐源（酷我/酷狗）对 VIP 专享曲目不报错，而是给一段固定的「开通 VIP」提示音：
+// 约 12 秒、进度条照走、按钮全正常，整首歌就是广告。用户实测"点好多歌都放这个"。
+// 判据 = 正在播的源是酷我/酷狗 + 时长落在这个区间。区间不能只卡上限：
+// 下限 8 秒是留给真音效/短提示的（3 秒的铃声不背这个锅），上限 20 秒卡住提示音在 12 秒附近。
+// 用**次数**而不是布尔：换源本身可能失败，失败要让下次播放还能再试，只封顶 2 次防死循环。
+const VIP_PREVIEW_MIN_SECONDS = 8;
+const VIP_PREVIEW_MAX_SECONDS = 20;
+// 换源在跑的时候不要再起第二个：loadedmetadata 可能重复触发，同一次只允一个流程。
+// token 用来作废"已经过期的那一轮"：这期间用户只要切过歌，在跑那一轮的结果就不许再写回。
+// pending 让"换源期间新触发的检测"不丢 —— 等这一轮收尾再按当时的实时时长补判一次。
+let vipPreviewInFlight = false;
+let vipPreviewToken = 0;
+let vipPreviewPending = false;
+
+async function handleVipPreviewIfNeeded(duration) {
+    const song = state.currentSong;
+    if (!song) return;
+    if (!(duration >= VIP_PREVIEW_MIN_SECONDS && duration <= VIP_PREVIEW_MAX_SECONDS)) return;
+    const activeSource = song.playedSource || song.source;
+    if (activeSource !== "kuwo" && activeSource !== "kugou") return;
+
+    // 上一轮换源还没回来：把这一轮的令牌作废（它已经过期），并排队等收尾补判，
+    // 否则用户切到另一首同样只有提示音的歌，那首歌就永远没人管了。
+    if (vipPreviewInFlight) {
+        vipPreviewPending = true;
+        vipPreviewToken += 1;
+        return;
+    }
+
+    // 已经为这首歌换过两次源、还是这么短 ⇒ 各源都只给提示音，别再折腾用户
+    if ((song.vipPreviewAttempts || 0) >= 2) {
+        debugLog(`[播放] ${song.name} 换源两次仍是 ${Math.round(duration)} 秒，停止尝试`);
+        showNotification("换源也没找到完整版本，换一首试试", "warning");
+        return;
+    }
+
+    vipPreviewInFlight = true;
+    const token = ++vipPreviewToken;
+    song.vipPreviewAttempts = (song.vipPreviewAttempts || 0) + 1;
+    // 换源没成（网络抖动 / 各源都没有）就把这次计数退回去 —— 否则两次失败就把这首歌锁死，
+    // 跟"换源失败不锁定"的初衷相反。
+    const refundAttempt = () => {
+        song.vipPreviewAttempts = Math.max(0, (song.vipPreviewAttempts || 1) - 1);
+    };
+
+    debugLog(`[播放] ${song.name} 只拿到 ${Math.round(duration)} 秒，疑似 VIP 提示音（第 ${song.vipPreviewAttempts} 次换源）`);
+    showNotification("这首歌那边只给了一段 VIP 提示音，正在换源", "warning");
+
+    try {
+        const fallback = await tryPlayFromOtherSources(song, ["320", "192", "128"], 10000);
+        // 令牌变了（或当前歌换了）= 这期间用户切过歌，本次结果作废：
+        // 只比对象引用不够 —— 切走再切回同一首时引用还相等，照样会把旧结果写回去。
+        if (token !== vipPreviewToken || state.currentSong !== song) {
+            debugLog(`[换源] 返回时已经切过歌了，放弃本次换源结果`);
+            refundAttempt();
+            return;
+        }
+        if (!fallback) {
+            // 不写回、不锁定：下次点这首歌还会再试
+            refundAttempt();
+            showNotification("换源也没找到能播的版本，换一首试试", "warning");
+            return;
+        }
+        const previousSourceName = getSourceShortName(song.source);
+        adoptFallbackSource(song, fallback);
+        refreshSongSourceBadges(song);
+        debugLog(`[换源] VIP 提示音 → ${getSourceShortName(fallback.source)}（音质 ${fallback.quality}），已写回条目`);
+        showNotification(`${previousSourceName}只有提示音，已切到${getSourceShortName(fallback.source)}`, "warning");
+        // 新源是不是也短，交给新一次 loadedmetadata 再判（那时 vipPreviewAttempts 已经 +1）
+        playSong(song, { autoplay: true });
+    } catch (error) {
+        refundAttempt();
+        debugLog(`[播放] VIP 提示音换源失败: ${error.message}`);
+        showNotification("换源失败了，换一首试试", "warning");
+    } finally {
+        vipPreviewInFlight = false;
+        // 换源期间还有歌在排队 ⇒ 用此刻播放器的真实时长补判一次
+        if (vipPreviewPending) {
+            vipPreviewPending = false;
+            const liveDuration = dom.audioPlayer && dom.audioPlayer.duration;
+            if (liveDuration) {
+                handleVipPreviewIfNeeded(liveDuration);
+            }
+        }
+    }
+}
+
 function handleLoadedMetadata() {
     const duration = dom.audioPlayer.duration || 0;
     dom.progressBar.max = duration;
@@ -4094,6 +4181,12 @@ function handleLoadedMetadata() {
     if (state.pendingSeekTime != null) {
         setAudioCurrentTime(state.pendingSeekTime);
         state.pendingSeekTime = null;
+    }
+
+    // 时长落在提示音区间 = 上游塞的是 VIP 提示音 / 试听片段（只在酷我/酷狗源上判，
+    // 网易和喜马拉雅不动；区间与换源逻辑全在 handleVipPreviewIfNeeded 里）
+    if (duration >= VIP_PREVIEW_MIN_SECONDS && duration <= VIP_PREVIEW_MAX_SECONDS) {
+        handleVipPreviewIfNeeded(duration);
     }
 }
 

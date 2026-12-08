@@ -151,7 +151,7 @@ const CACHE_NAMES = {
     //       默认 0.00001（只比原来高一档，不再一步跳 1000 倍）。
     //       面板双击换一档，面板底部显示当前档位 —— 省掉「改数字→部署→等 SW→再测」的来回。
     //       面板同时显示 ctxState / ctxTime / osc / muted / volume，一次看清是哪种无声。
-    shell: 'solara-shell-v68',    // 应用壳（CSS, JS, HTML）
+    shell: 'solara-shell-v69',    // 应用壳（CSS, JS, HTML）
     // v31: 酷狗取链预算 8s→3.5s、重试 4 圈→2 圈、连续 2 次取不到就提前换源
     // v32: 换源成功后把实际能播的源写回条目（source/id 一起换），下次点它不再先试旧源
     //      （实测 404 的歌要耗满 8s 才换源）+ SW 消息改走 event.ports[0]
@@ -166,6 +166,11 @@ const CACHE_NAMES = {
     // v39: 喜马拉雅专辑音轨区分「没拉到」和「真没免费内容」——原来任何异常都返回空数组，
     //      网络抖一下用户就看到"该专辑暂无免费内容"，再点一次又出来 20 集（用户实测反馈）。
     //      现在两次重试 + 超时 5s→8s，全失败返回 null，提示改成"再点一次试试"。
+    // v40: 桌面下背景不跟封面变色 —— body 的 background-color:#0f0f0f 不透明，把 html 的
+    //      var(--bg-gradient) 和 z-index:-2 的 .background-stage 全盖住了，于是按钮/标题取到色、
+    //      背景永远一片死灰。改 body 透明（css/style.css），渐变没算出来时 html 仍有 #0f0f0f 兜底。
+    //      另加：酷我/酷狗给 VIP 专享曲目会塞约 12 秒的「开通 VIP」提示音，不报错、进度条照走；
+    //      现在 loadedmetadata 里按「时长 <= 25 秒 + 源是酷我/酷狗」判定，自动换源（每首只试一次）。
     audio: 'solara-audio-v1',     // 缓存的音频
 };
 

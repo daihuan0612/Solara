@@ -96,7 +96,11 @@ body {
     box-sizing: border-box;
     color: var(--text-color);
     transition: color 0.5s;
-    background-color: #0f0f0f;
+    /* 2026-12-08：原来是 #0f0f0f。body 撑满视口且不透明，会把 html 的 var(--bg-gradient)
+       连同 z-index:-2 的 .background-stage 一起盖死 —— 按钮/标题能取到封面色，背景永远是
+       一片死灰（用户实测：播放元素换了，背景不换）。改成透明后由 html 的渐变负责铺底，
+       取色才看得见；渐变没算出来时 html 仍有 #0f0f0f 兜底，深色模式也一样。 */
+    background-color: transparent;
 }
 
 .background-stage {
