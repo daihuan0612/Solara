@@ -12,7 +12,20 @@ const CACHE_NAMES = {
     // v27: 调试台加「复制全部」（含 user-select 修复与胶囊自适应）；GD 通道修复（直连降级可自动恢复、
     //      试音质改串行、网易音频 https 直链优先）—— 改静态资源必须抬版本号，否则 cacheFirst 会一直发旧副本
     // v26: 封面取色再调——主色改取"封面占比最大的那种实际颜色"(有色像素按色相加权取众数,近黑白才回退中性);背景恢复成"有色中间调"(融入封面,不发灰不惨白),强调色仍固定可读明度
-    // v63: 🛑 **保活（AudioContext 振荡器）整体停用** —— 三轮真机证据的最终结论。
+    // v64: ⚡ 保活复活并改成「手持会话交接」—— v63 停用保活后控件播完直接消失，证明保活确实在托控件。
+    //      三次真机对照把结论钉死了：
+    //        v58 锁屏时有保活 ⇒ 控件在；v63 无保活 ⇒ 控件消失；
+    //        v61 `running 时12.5` 整首无声 ⇒ 冻结的上下文会拖哑 <audio>；
+    //        v62 封面出现→瞬间清空 ⇒ stopGuard 里的 close() 是打掉控件的元凶。
+    //      ⇒ 四分五裂的取舍收敛成一条交接链：
+    //        ① 播放中：stopGuard() 只 suspend()（**永不 close**），会话让给 <audio> ⇒ 有声；
+    //        ② ended 瞬间：autoPlayNext 先重写锁屏元数据，再 solaraAudioGuard.start() 把保活接回来
+    //           占住会话 ⇒ 控件与歌名不丢（<audio> 一 ended 就松手，这几秒没人占就没了）；
+    //        ③ 下一首起播：playSong 再 suspend 让位，回到 ①。
+    //        ④ guardInterval 由 10s 改 3s，并新增**冻结自愈**：state 报 running 但 currentTime
+    //           两次采样不动 ⇒ 原地 suspend→resume 同一对象（guardWake 计数），绝不重建。
+    //        ⑤ initGuard 复用时也会 resume —— 原来直接 return，导致"锁屏了想用守卫却叫不醒"。
+    //      面板「实停」= 真正执行挂起的次数（应该随切歌增长）。    // v63: 🛑 **保活（AudioContext 振荡器）整体停用** —— 三轮真机证据的最终结论。
     //      ① v58：`保活 none`（根本没上下文）但**锁屏控件是在的** ⇒ 控件靠的是 <audio> 的
     //         MediaSession，不是 AudioContext。保活对"托住控件"没必要。
     //      ② v61：`保活 running 时12.5 振1` 却整首没声 ⇒ AudioContext 与 <audio> 共用会话，
@@ -117,7 +130,7 @@ const CACHE_NAMES = {
     //       默认 0.00001（只比原来高一档，不再一步跳 1000 倍）。
     //       面板双击换一档，面板底部显示当前档位 —— 省掉「改数字→部署→等 SW→再测」的来回。
     //       面板同时显示 ctxState / ctxTime / osc / muted / volume，一次看清是哪种无声。
-    shell: 'solara-shell-v63',    // 应用壳（CSS, JS, HTML）
+    shell: 'solara-shell-v64',    // 应用壳（CSS, JS, HTML）
     // v31: 酷狗取链预算 8s→3.5s、重试 4 圈→2 圈、连续 2 次取不到就提前换源
     // v32: 换源成功后把实际能播的源写回条目（source/id 一起换），下次点它不再先试旧源
     //      （实测 404 的歌要耗满 8s 才换源）+ SW 消息改走 event.ports[0]

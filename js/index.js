@@ -8824,6 +8824,15 @@ function autoPlayNext() {
         if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'playing';
     } catch (e) { /* 忽略 */ }
 
+    // ⚡️⚡️ 更要紧的一步：把保活**立刻接回来**占住音频会话。
+    //   <audio> 一 ended，它自己就不再持有会话了 —— 这就是"播完控件直接消失"的真正原因。
+    //   播放期间我们是故意让保活挂起、把会话让给 <audio> 的（否则冻结的上下文会把它拖哑），
+    //   所以这一刻必须由保活顶上，等下一首起播时 playSong 又会把它挂起让位。
+    //   这样：播放中有声、播完到下一首之间的空档控件不丢。
+    try {
+        if (window.solaraAudioGuard) window.solaraAudioGuard.start();
+    } catch (e) { /* 忽略 */ }
+
     // 强制重置播放锁，防止因为上一首结束时的状态错误导致无法切歌
     state._isPlayingSong = false;
     
@@ -9561,21 +9570,23 @@ function hideNotification() {
     
     // 初始化一个极低功耗的静音守护进程
     function initGuard() {
-        // 🛑🛑 2026-12-08 真机定论：**保活（AudioContext 振荡器）整体停用**，不再创建。
-        // 一路走下来的证据链：
-        //  ① v58 读数：`保活 none`（根本没有上下文），**但锁屏控件是在的** ——
-        //     说明控件靠的是 <audio> 的 MediaSession，不是 AudioContext。保活对"托住控件"没必要。
-        //  ② v61 读数：`保活 running 时12.5 振1`，整首却**没声音** ——
-        //     AudioContext 与 <audio> 共用音频会话，上下文被系统静默挂起后占着会话不工作，
-        //     <audio> 跟着失声。保活不但没帮忙，还把声音拖下水。
-        //  ③ v62 真机：切歌瞬间封面正常出现，**紧接着控件被清空** ——
-        //     `stopGuard()` 里的 audioCtx.close() 会让 iOS 判定"该 app 没有音频在播"，
-        //     当场清掉锁屏控件。保活在这里是**破坏**项。
-        // ⇒ 结论：保活的存在只带来两种坏结果（拖累声音 / 打掉控件），收益为零。
-        //   正确结构：播放时让 <audio> 独占会话；播完由 autoPlayNext 重写锁屏元数据保住控件。
-        //   下面这些代码保留着不删，是为了留档与将来万一要复活时有参照，但一律不执行。
-        if (true) return;   // 保活停用开关
-        if (audioCtx) return;
+        // 🛑 2026-12-08 三次真机对照后的最终结论（前两版判断各错一半，这里记清楚）：
+        //  ① **保活确实在托住锁屏控件** —— v58 锁屏时有保活 ⇒ 控件在；
+        //     v63 把保活整个停用 ⇒ 控件播完直接消失。所以不能停用。
+        //  ② **但保活会拖累声音** —— v61 读数 `running 时12.5`，上下文被 iOS 静默挂起
+        //     （state 仍写 running、时钟冻结），占着共享音频会话却不工作，<audio> 跟着失声。
+        //  ③ **close() 会当场打掉控件** —— v62 用户点亮屏幕看到"封面出现后瞬间清空"。
+        // ⇒ 结论：保活要**常驻**，但必须做两件事：
+        //     a) 能自己发现"时钟冻结"并原地唤醒（见下面 guardInterval 的新逻辑）；
+        //     b) 任何收尾都只 suspend()，**永不 close()**（见 stopGuard）。
+        if (audioCtx) {
+            // 复用已有上下文时也要尝试唤醒 —— 它可能正被 suspend 着（stopGuard 挂起的）。
+            // 原来这里直接 return，导致"锁屏了、想用守卫，却叫不醒它"。
+            if (audioCtx.state === 'suspended') {
+                audioCtx.resume().catch(() => { /* 无手势时可能失败，交给 guardInterval 重试 */ });
+            }
+            return;
+        }
         
         const AudioContext = window.AudioContext || window.webkitAudioContext;
         if (!AudioContext) return;
@@ -9610,19 +9621,37 @@ function hideNotification() {
 
             console.log('🛡️ 音频保活守卫已启动');
             
-            // 原版做法（d37780a）：每 10 秒看一眼，**只在 suspended 时尝试 resume()，从不重建**。
-            // ⚠️ 这里曾被改成"时钟停走就 close 重建"，是真机「重建 38」的来源：
-            //    suspended 时 currentTime 本来就不动，于是每轮都判成挂起、每轮重建，
-            //    最后把这页的音频会话名额耗尽、连锁屏控件都被摘掉。整段已回退。
+            // ⚡️⚡️ 冻结自愈（2026-12-08 v61 真机坐实后加的）：只判 suspended 不够。
+            //   iOS 在后台会把上下文**静默挂起**：state 照样报 running，但 currentTime 冻住不动。
+            //   这种"半死不活"最坏 —— 它占着共享音频会话却不工作，<audio> 跟着没声
+            //   （v61 读数：`保活 running 时12.5 振1`，整首无声，解锁才出声）。
+            //   ⇒ 每 3 秒采样一次时钟：读数没动就原地 wake（suspend→resume 同一对象，
+            //     **绝不 close、绝不重建**，避免 v55「重建 38」耗光名额的灾难）。
+            let lastCtxTime = -1;
+            let frozenHits = 0;
             guardInterval = setInterval(() => {
-                if (audioCtx && audioCtx.state === 'suspended') {
-                    audioCtx.resume().then(() => {
-                        console.log('🛡️ AudioContext 已恢复');
-                    }).catch(e => {
-                        console.warn('🛡️ 恢复 AudioContext 失败:', e);
-                    });
+                if (!audioCtx) return;
+                const st = audioCtx.state;
+                if (st === 'suspended') {
+                    audioCtx.resume().catch(() => { /* 后台无手势时可能失败，下一轮再试 */ });
+                    return;
                 }
-            }, 10000);
+                if (st === 'running') {
+                    const now = audioCtx.currentTime;
+                    if (lastCtxTime >= 0 && now === lastCtxTime) {
+                        frozenHits++;
+                        // 连续两次采样都没走 = 确认冻结，原地唤醒一次
+                        if (frozenHits >= 2) {
+                            frozenHits = 0;
+                            if (window.__pwaDiagMark) window.__pwaDiagMark('guardWake');
+                            audioCtx.suspend().then(() => audioCtx.resume()).catch(() => {});
+                        }
+                    } else {
+                        frozenHits = 0;
+                    }
+                    lastCtxTime = now;
+                }
+            }, 3000);
             
         } catch (error) {
             console.error('🛡️ 音频保活守卫启动失败:', error);
@@ -9647,36 +9676,18 @@ function hideNotification() {
         //   （v57 那次"播一半自动暂停"的真凶后来查明是握手 setTimeout 跨歌残留，见 DN6。）
         if (window.__pwaDiagMark) window.__pwaDiagMark('stopReal');
 
-        if (oscillator) {
+        // ⚠️ 振荡器与定时器都**不停**：只挂起上下文。
+        //   停掉 oscillator 之后，上下文里就没有声源了，resume 回来也是空的；
+        //   guardInterval 还要留着做"冻结自愈"，它是唯一能发现上下文被静默挂起的东西。
+        if (audioCtx && audioCtx.state === 'running') {
             try {
-                oscillator.stop();
-                oscillator.disconnect();
-            } catch (error) {
-                console.error('🛡️ 停止守卫失败:', error);
-            }
-            oscillator = null;
+                audioCtx.suspend().catch(() => { /* 忽略 */ });
+            } catch (error) { /* 忽略 */ }
         }
-        
-        if (guardInterval) {
-            clearInterval(guardInterval);
-            guardInterval = null;
-        }
+        // 增益归 0：挂起期间不留任何可听成分（1Hz 本身听不见，但保险）
+        if (guardGain) { try { guardGain.gain.value = 0; } catch (e) { /* 忽略 */ } }
 
-        // 释放整个 AudioContext（2026-12-08 对齐 fork 过来的原始实现）：
-        // 不 close 的话，被 iOS 挂起的上下文会一直悬着，initGuard 里无论怎么重建振荡器
-        // 都救不回来（真机：ctxTime 停在 1 就是它没在走）。close + 置 null 之后，
-        // 下次 initGuard 会 new 一个新的，等于重新申请一次音频会话。
-        if (audioCtx) {
-            try {
-                audioCtx.close();
-            } catch (error) {
-                /* 已关闭或不可关闭，忽略 */
-            }
-            audioCtx = null;
-        }
-        guardGain = null;
-
-        console.log('🛡️ 音频保活守卫已停止（上下文已释放）');
+        console.log('🛡️ 音频保活守卫已挂起（上下文与振荡器保留，可随时恢复）');
     }
     
     // 智能管理守卫状态
