@@ -9571,7 +9571,18 @@ function hideNotification() {
             guardGain.connect(audioCtx.destination);
             
             oscillator.start();
-            
+
+            // ⚡️⚡️ 关键一行（2026-12-08 真机读数坐实）：新建的 AudioContext 在 iOS 上
+            // **默认就是 suspended**，必须显式 resume() 才会真的开始跑。
+            // 缺了它，上下文的状态会一直停在 suspended、currentTime 恒为 0，
+            // 等于"假装挂了个守卫"——它不占任何音频会话，锁屏控件就没有东西托着。
+            // 真机证据（v60 面板）：`保活 suspended 时0 振1 / 静音0 音量1.00`
+            //   → 振荡器在、没静音、音量正常，但时钟 0 秒没走过一次。
+            // 原版 AudioGuard.start() 里就有这句，我这份漏了。
+            if (audioCtx.state === 'suspended') {
+                audioCtx.resume().catch(e => console.warn('🛡️ 首次 resume 失败（可能需要手势）:', e));
+            }
+
             console.log('🛡️ 音频保活守卫已启动');
             
             // 原版做法（d37780a）：每 10 秒看一眼，**只在 suspended 时尝试 resume()，从不重建**。
@@ -9681,15 +9692,22 @@ function hideNotification() {
         }
     }
 
-    // iOS 需要用户交互才能启动 AudioContext
+    // iOS 需要用户交互才能启动 AudioContext。
+    // ⚡️ 2026-12-08 真机修正：原来这里只管 initGuard，而 initGuard 里
+    // `if (audioCtx) return` 会直接返回、**不会唤醒已存在但 suspended 的上下文**；
+    // 而且它执行一次就把监听移除了，之后再被系统挂起就永远没机会唤醒。
+    // 现在：每次点击/触摸都尝试唤醒（resume 本身几乎无开销），监听常驻。
     const activate = () => {
         initGuard();
-        document.removeEventListener('click', activate);
-        document.removeEventListener('touchstart', activate);
+        if (audioCtx && audioCtx.state === 'suspended') {
+            audioCtx.resume().catch(e => console.warn('🛡️ 手势唤醒守卫失败:', e));
+        }
     };
     
     document.addEventListener('click', activate);
     document.addEventListener('touchstart', activate);
+    // 额外：手指抬起也算一次手势窗口，别放过
+    document.addEventListener('touchend', activate);
     
     // 延迟初始检查
     setTimeout(() => {

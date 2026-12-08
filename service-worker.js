@@ -12,6 +12,14 @@ const CACHE_NAMES = {
     // v27: 调试台加「复制全部」（含 user-select 修复与胶囊自适应）；GD 通道修复（直连降级可自动恢复、
     //      试音质改串行、网易音频 https 直链优先）—— 改静态资源必须抬版本号，否则 cacheFirst 会一直发旧副本
     // v26: 封面取色再调——主色改取"封面占比最大的那种实际颜色"(有色像素按色相加权取众数,近黑白才回退中性);背景恢复成"有色中间调"(融入封面,不发灰不惨白),强调色仍固定可读明度
+    // v61: ⚡ 补上新 AudioContext 的首次 resume() —— 真机读数（保活 suspended 时0 振1 /
+    //      静音0 音量1.00）坐实：振荡器建出来了、没静音、音量正常，但时钟一次都没走。
+    //      原因是 iOS 上 `new AudioContext()` **默认 suspended**，必须显式 resume() 才跑。
+    //      initGuard 里漏了这一句，等于"假装挂了个守卫"：不占任何音频会话，控件就没有东西托着。
+    //      原版 AudioGuard.start() 本来就有这句。
+    //      同时修 activate：它原来只管 initGuard（而 initGuard 的 `if (audioCtx) return`
+    //      不会唤醒已 suspended 的上下文），且执行一次就移除监听、之后再被挂起没法唤醒。
+    //      现在每次点击/触摸/抬手都尝试 resume，监听常驻。
     // v60: 守卫改成「一次性占用、永不主动 close」—— 圆桌 D2 命中真机后的定论。
     //      v58 读数（退场 4 / 保活 none / 控件不在）证明：前台一"空闲"就 stopGuard，
     //      用户再锁屏时 initGuard 新建的上下文没有手势、一出生 suspended，占不住会话，
@@ -85,7 +93,7 @@ const CACHE_NAMES = {
     //       默认 0.00001（只比原来高一档，不再一步跳 1000 倍）。
     //       面板双击换一档，面板底部显示当前档位 —— 省掉「改数字→部署→等 SW→再测」的来回。
     //       面板同时显示 ctxState / ctxTime / osc / muted / volume，一次看清是哪种无声。
-    shell: 'solara-shell-v60',    // 应用壳（CSS, JS, HTML）
+    shell: 'solara-shell-v61',    // 应用壳（CSS, JS, HTML）
     // v31: 酷狗取链预算 8s→3.5s、重试 4 圈→2 圈、连续 2 次取不到就提前换源
     // v32: 换源成功后把实际能播的源写回条目（source/id 一起换），下次点它不再先试旧源
     //      （实测 404 的歌要耗满 8s 才换源）+ SW 消息改走 event.ports[0]
