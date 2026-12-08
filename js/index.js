@@ -9424,6 +9424,12 @@ function hideNotification() {
     let audioCtx = null;
     let oscillator = null;
     let guardInterval = null;
+    // 保活增益节点提到模块级：面板要能在真机上现场切档位，不用反复装包
+    let guardGain = null;
+    // 可选增益档位（从小到大）。振荡器是 1Hz 次声波，人耳听不见，
+    // 所以这里试的是「低到 iOS 不认」与「高到可能漏音」之间的分界，不是听感大小。
+    const GUARD_GAINS = [0.000001, 0.00001, 0.0001, 0.001, 0.01];
+    let guardGainIndex = 1;   // 默认 0.00001（比原来的 0.000001 高一档，先小步试）
     
     // 初始化一个极低功耗的静音守护进程
     function initGuard() {
@@ -9436,15 +9442,15 @@ function hideNotification() {
             try {
                 if (audioCtx.state === 'suspended') audioCtx.resume();
                 if (!oscillator) {
-                    const gainNode = audioCtx.createGain();
+                    guardGain = audioCtx.createGain();
                     oscillator = audioCtx.createOscillator();
                     oscillator.type = 'sine';
                     oscillator.frequency.value = 1;
-                    gainNode.gain.value = 0.001; // 0.000001 太低：真机实测 iOS 不认它占住音频会话
-                    oscillator.connect(gainNode);
-                    gainNode.connect(audioCtx.destination);
+                    guardGain.gain.value = GUARD_GAINS[guardGainIndex];
+                    oscillator.connect(guardGain);
+                    guardGain.connect(audioCtx.destination);
                     oscillator.start();
-                    console.log('🛡️ 振荡器已重新接上');
+                    console.log('🛡️ 振荡器已重新接上，增益', GUARD_GAINS[guardGainIndex]);
                 }
                 if (!guardInterval) {
                     guardInterval = setInterval(() => {
@@ -9471,15 +9477,15 @@ function hideNotification() {
             
             // 创建振荡器
             oscillator = audioCtx.createOscillator();
-            const gainNode = audioCtx.createGain();
+            guardGain = audioCtx.createGain();
             
-            // 设置极低频率和增益 (人耳听不见，但硬件必须保持开启)
+            // 设置极低频率和增益 (1Hz 次声波，人耳听不见，但硬件必须保持开启)
             oscillator.type = 'sine';
-            oscillator.frequency.value = 1; // 1Hz 极低频
-            gainNode.gain.value = 0.001; // 0.000001 太低：真机实测 iOS 不认它占住音频会话
+            oscillator.frequency.value = 1;
+            guardGain.gain.value = GUARD_GAINS[guardGainIndex];
             
-            oscillator.connect(gainNode);
-            gainNode.connect(audioCtx.destination);
+            oscillator.connect(guardGain);
+            guardGain.connect(audioCtx.destination);
             
             oscillator.start();
             
@@ -9585,9 +9591,27 @@ function hideNotification() {
             // 振荡器是不是真在跑 + 它的时钟走没走 —— 用来区分「保活挂着但没出声」和「保活根本没跑」
             oscRunning: !!oscillator,
             contextTime: audioCtx ? Math.round(audioCtx.currentTime * 10) / 10 : 0,
+            gain: guardGain ? guardGain.gain.value : (GUARD_GAINS[guardGainIndex] || 0),
+            gainIndex: guardGainIndex,
+            gainSteps: GUARD_GAINS,
             lockScreen: document.visibilityState === 'hidden',
             hasAudio: dom.audioPlayer ? !!dom.audioPlayer.src : false
-        })
+        }),
+        // 真机现场调档：面板点一下换一档，避免为了试一个数字反复装包
+        setGain: (v) => {
+            const i = GUARD_GAINS.indexOf(v);
+            if (i >= 0) guardGainIndex = i;
+            if (guardGain) guardGain.gain.value = v;
+            console.log('🛡️ 保活增益设为', v);
+            return v;
+        },
+        nextGain: () => {
+            guardGainIndex = (guardGainIndex + 1) % GUARD_GAINS.length;
+            const v = GUARD_GAINS[guardGainIndex];
+            if (guardGain) guardGain.gain.value = v;
+            console.log('🛡️ 保活增益切到', v);
+            return v;
+        }
     };
 })();
 
@@ -9678,7 +9702,9 @@ function hideNotification() {
             ' 时' + (g.contextTime == null ? '?' : g.contextTime) +
             ' 振' + (g.oscRunning ? 1 : 0) +
             ' / 静音' + (ap ? (ap.muted ? 1 : 0) : '?') +
-            ' 音量' + (ap && typeof ap.volume === 'number' ? ap.volume.toFixed(2) : '?');
+            ' 音量' + (ap && typeof ap.volume === 'number' ? ap.volume.toFixed(2) : '?') + '\n' +
+            '增益 ' + (g.gain == null ? '?' : g.gain) +
+            '（' + ((g.gainIndex == null ? 0 : g.gainIndex) + 1) + '/5）双击面板换一档';
     }
 
     function bump(name) {
@@ -9741,6 +9767,17 @@ function hideNotification() {
         panel.addEventListener('click', function () {
             collapsed = !collapsed;
             render();
+        });
+        // 双击切保活增益档位：真机现场比对哪一档能让 iOS 认下音频会话，
+        // 省掉「改一个数字→commit→部署→等 SW→再测」的来回（一轮一轮太慢）
+        panel.addEventListener('dblclick', function (ev) {
+            ev.stopPropagation();
+            try {
+                if (window.solaraAudioGuard && window.solaraAudioGuard.nextGain) {
+                    window.solaraAudioGuard.nextGain();
+                    render();
+                }
+            } catch (e) { /* 忽略 */ }
         });
         document.body.appendChild(panel);
         render();
