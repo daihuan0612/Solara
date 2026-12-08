@@ -8567,22 +8567,26 @@ async function playSong(song, options = {}) {
                 } catch (e) { console.warn('锁屏元数据预设失败:', e); }
             }
 
-            // ⚡️⚡️ 不再用静音兜底（2026-12-08 真机实测两轮后定调）⚡️⚡️
-            // 历史：原来「先静音播、成功后再取消静音」是为了绕过浏览器自动播放限制。
-            // 但真机数据证明这条路在后台是坏的：
-            //   · v44 实测 play 调2/成2/拒0 —— play() 本来就成功，根本不需要静音兜底；
-            //   · 静音播放不被 iOS 计入活跃媒体 ⇒ 锁屏控件被摘掉；
-            //   · 后台 setTimeout 被节流 ⇒ muted=false 迟迟不执行 ⇒ 用户全程无声。
-            // 所以这里直接出声播。自动播放被拒的情况由下面的 catch 兜（会转 armResumeOnGesture）。
-            // inBackground 仅用于打标记，不再影响是否静音。
+            // ⚡️⚡️ 静音优先策略 ⚡️⚡️（2026-12-08 从最早实现 d37780a 恢复原版）
+            // 原注释：「浏览器自动播放策略只允许静音音频自动播放。
+            //          先静音播放，成功后再取消静音，确保自动播放成功。」
+            // ⚠️ v46 我以"play() 本来就成功、不需要静音兜底"为由把它删了，
+            //    但那样同时丢掉了它的另一个作用：**静音起步 → 播起来 → 放开音量**，
+            //    这本身就是一次输出通道的重新打开（和后面的"硬件通道强制握手"是同一类手法，
+            //    只是一个在起播时、一个在播稳之后）。
+            // 两点收紧：静音窗口固定 100ms（原版值）；取消静音用 await 串在本函数里执行完，
+            // 不挂在裸 setTimeout 上，避免被后台定时器节流拖成"一直静着"。
             const inBackground = document.visibilityState === 'hidden';
             try {
-                player.muted = false;
+                player.muted = true;
                 player.volume = safeVolume;
                 if (window.__pwaDiagMark) window.__pwaDiagMark('playCalled');
                 await player.play();
                 if (window.__pwaDiagMark) window.__pwaDiagMark('playResolved');
                 if (window.__pwaDiagMark) window.__pwaDiagMark(inBackground ? 'playBg' : 'playFg');
+                await new Promise(r => setTimeout(r, 100));
+                player.muted = false;
+                if (window.__pwaDiagMark) window.__pwaDiagMark('unmuted');
                 if (player.muted) {
                     // 兜一手：任何路径下把静音关掉，并记录一次「还静着」
                     if (window.__pwaDiagMark) window.__pwaDiagMark('wasMuted');
@@ -8592,29 +8596,6 @@ async function playSong(song, options = {}) {
                 if (player.paused && !player.ended && playInitiatedByUser) {
                     armResumeOnGesture();
                     showNotification("点击页面任意处继续播放", "error", 6000);
-                }
-
-                // ⚡️⚡️ [核心修复 1] 硬件通道强制握手 ⚡️⚡️
-                // 2026-12-08 从最早的实现（提交 d37780a）原样恢复 —— 这就是用户记忆里
-                // "切到后台会静音一下、然后突然发声"的那一招，原名就叫「硬件通道强制握手」。
-                // 它在 v46 被我误删：当时删的是"绕过自动播放限制的静音兜底"，
-                // 而这一招用途完全不同 —— 它是**已经播起来之后**再抖一次静音，
-                // 逼 iOS 把音频输出通道重新打开。真机症状（后台切过来的歌只走进度、没声音）
-                // 正是"通道没打开"的表现。
-                // 窗口取 50ms（原版也是 50ms）：够触发通道重开，又短到不会被 iOS 判成
-                // "静音媒体"从而把锁屏控件摘掉。
-                if (isIOSPWA) {
-                    setTimeout(() => {
-                        try {
-                            if (!player.src || player.paused) return;
-                            player.muted = true;
-                            player.volume = safeVolume;
-                            setTimeout(() => {
-                                player.muted = false;
-                                if (window.__pwaDiagMark) window.__pwaDiagMark('hwHandshake');
-                            }, 50);
-                        } catch (e) { /* 忽略 */ }
-                    }, 100);
                 }
             } catch (error) {
                 if (window.__pwaDiagMark) window.__pwaDiagMark('playRejected');
@@ -8641,22 +8622,36 @@ async function playSong(song, options = {}) {
             }
 
             // ⚡️⚡️ [核心修复 1] 硬件通道强制握手 ⚡️⚡️
+            // 原版（d37780a）就有，窗口也是 50ms；这里只补了一个观测埋点。
+            // 作用：播稳之后再抖一次静音，逼 iOS 重新打开音频输出通道。
             if (isIOS) {
                 setTimeout(() => {
+                    if (!player.src || player.paused) return;
                     player.muted = true;
                     player.volume = safeVolume;
                     setTimeout(() => {
                         player.muted = false;
+                        if (window.__pwaDiagMark) window.__pwaDiagMark('hwHandshake');
                         console.log('🔊 硬件通道强制握手完成');
                     }, 50);
                 }, 100);
             }
 
-            // ⚡️⚡️ [核心修复 2] 延迟关闭守护进程 ⚡️⚡️
-            // ⚠️ 这里原来有「播放成功后 3 秒主动 stop 保活」的逻辑，已删除（2026-12-08 真机实测）：
-            // stopGuard 停掉振荡器后 initGuard 又被挡在 audioCtx 上，音频会话断了就再也接不回来，
-            // 导致「第一首有声、第二首起全程无声、解锁才出声」。保活必须一直挂着。
-            // 只在真正离开（停止播放且已回前台）时才停，见 manageGuard。
+            // ⚡️⚡️ [核心修复 2] 延迟关闭守护进程 ⚡️⚡️（2026-12-08 按原版 d37780a 恢复）
+            // 原逻辑：播起来 3 秒后把守卫停掉。看着像"写反"，其实是整体节奏的一环 ——
+            //   守卫负责的是**切歌那个空档**；歌一旦真播起来，<audio> 自己就占着音频会话，
+            //   守卫留着纯耗电；下一首切歌时 playSong 开头会再 start() 一次。
+            // ⚠️ 它曾经"坏了"的真正原因不是这个节奏，而是当时 stop 不 close 上下文，
+            //    导致 initGuard 被 `if(audioCtx) return` 挡住再也起不来（第二首起全程无声）。
+            //    现在 stopGuard 会 close + 置 null，节奏就重新成立了。
+            if (isIOSPWA && window.solaraAudioGuard) {
+                setTimeout(() => {
+                    if (!player.paused && dom.audioPlayer && !dom.audioPlayer.ended) {
+                        window.solaraAudioGuard.stop();
+                        if (window.__pwaDiagMark) window.__pwaDiagMark('guardHandoff');
+                    }
+                }, 3000);
+            }
 
             // 只在确实播起来时才补真封面，避免播放失败后锁屏显示一首没在放的歌
             if (!player.paused) setTimeout(() => updateMediaMetadataForLockScreen(song), 500);
@@ -9816,9 +9811,9 @@ function hideNotification() {
             '（后' + (st.playBg || 0) + '/前' + (st.playFg || 0) + '）\n' +
             // 后台硬件重同步：试/成/败 —— 用来确认这招有没有真的被触发、有没有真的播起来
             '重同步 试' + (st.resyncTry || 0) + '/成' + (st.resyncOk || 0) + '/败' + (st.resyncFail || 0) + '\n' +
-            // 握手 = 硬件通道强制握手（静音 50ms 再放开）；重建 = 检测到上下文被 iOS 挂起后重建的次数
-            // 这两个是真正能"让声音出来"的动作，看它们有没有被触发
-            '握手 ' + (st.hwHandshake || 0) + ' · 上下文重建 ' + (st.ctxStalled || 0) + '\n' +
+            // 握手指硬件通道强制握手；重建指检测到上下文被 iOS 挂起后重建；交接指 3 秒后守卫退场
+            '握手 ' + (st.hwHandshake || 0) + ' · 重建 ' + (st.ctxStalled || 0) +
+            ' · 退场 ' + (st.guardHandoff || 0) + ' · 解静 ' + (st.unmuted || 0) + '\n' +
             '锁屏 ' + st.hiddenCount + ' 次 / 解锁 ' + st.visibleCount + ' 次\n' +
             '视口 ' + window.innerHeight + '/' + document.documentElement.clientHeight +
             '/' + screen.height + '/' + (window.visualViewport ? Math.round(window.visualViewport.height) : 0) + '\n' +
