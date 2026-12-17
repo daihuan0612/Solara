@@ -2780,16 +2780,137 @@ function showAlbumCoverPlaceholder() {
     }
 }
 
-function setAlbumCoverImage(url) {
+// ── 封面加载器（2026-12-17）─────────────────────────────────────────────
+// 旧流程先在隐藏的 Image 里下载，成功后才写进页面；3 秒没等到就换占位图。
+// 结果：网络慢一点时旧封面一直留在屏幕上，用户只能切走再切回来重新触发。
+// 现在直接把候选地址交给页面里的 <img>，由它自己触发 load/error；超时只换下一个
+// 候选或重试同一轮，不会把已经能显示的图丢掉。每轮最多两个候选轮次，失败后调用方
+// 还会继续走网易封面 / 本地缓存兜底。
+const ARTWORK_CANDIDATE_TIMEOUT_MS = 6000;
+const ARTWORK_RETRY_ROUNDS = 2;
+const ARTWORK_RETRY_DELAY_MS = 1500;
+let artworkRequestSeq = 0;
+
+function beginAlbumCoverLoading() {
+    dom.albumCover.classList.add("loading");
+    dom.albumCover.innerHTML = PLACEHOLDER_HTML;
+    state.currentArtworkUrl = null;
+}
+
+function commitAlbumCover(url) {
     const safeUrl = toAbsoluteUrl(preferHttpsUrl(url));
     state.currentArtworkUrl = safeUrl;
-    // 移除crossorigin属性，因为有些服务器可能不支持CORS
-    // 保留referrerpolicy="no-referrer"以保护隐私并解决某些跨域问题
-    dom.albumCover.innerHTML = `<img src="${safeUrl}" alt="专辑封面" referrerpolicy="no-referrer">`;
     dom.albumCover.classList.remove("loading");
     if (typeof window.__SOLARA_UPDATE_MEDIA_METADATA === 'function') {
         window.__SOLARA_UPDATE_MEDIA_METADATA();
     }
+}
+
+function setAlbumCoverImage(url) {
+    const safeUrl = toAbsoluteUrl(preferHttpsUrl(url));
+    // 移除crossorigin属性，因为有些服务器可能不支持CORS
+    // 保留referrerpolicy="no-referrer"以保护隐私并解决某些跨域问题
+    dom.albumCover.innerHTML = `<img src="${safeUrl}" alt="专辑封面" referrerpolicy="no-referrer">`;
+    commitAlbumCover(safeUrl);
+}
+
+// 同一条封面在不同源之间可能有多个可达地址；返回顺序就是尝试顺序。
+function buildArtworkCandidateUrls(actualImageUrl, song, proxyUrl) {
+    const helper = window.SolaraArtwork;
+    const rawPicUrl = song && song.pic_url ? song.pic_url : "";
+    const fallbackProxy = proxyUrl || (actualImageUrl ? buildAudioProxyUrl(actualImageUrl) : "");
+    if (helper && typeof helper.buildArtworkCandidates === "function") {
+        return helper.buildArtworkCandidates({
+            actualUrl: actualImageUrl || "",
+            rawPicUrl,
+            proxyUrl: fallbackProxy,
+            baseUrl: window.location.href,
+        });
+    }
+    // 旧缓存壳没带上纯函数脚本时，至少保持原来“解析出的地址优先”的行为。
+    return actualImageUrl ? [toAbsoluteUrl(preferHttpsUrl(actualImageUrl))] : [];
+}
+
+function getPreferredArtworkUrl(song) {
+    const rawPicUrl = song && song.pic_url ? song.pic_url : "";
+    const helper = window.SolaraArtwork;
+    if (rawPicUrl && helper && typeof helper.getKuwoDirectUrl === "function") {
+        const direct = helper.getKuwoDirectUrl(rawPicUrl, window.location.href);
+        if (direct) return direct;
+    }
+    return API.getPicUrl(song);
+}
+
+// 把候选地址直接放进页面的 <img>。只有 requestId 仍是当前请求、state.currentSong
+// 仍是这首歌时才允许落地；旧请求的 load/error/定时器一律不能改当前封面。
+function loadArtworkCandidatesIntoDom(song, candidates, requestId) {
+    return new Promise((resolve) => {
+        if (!Array.isArray(candidates) || candidates.length === 0) {
+            resolve(null);
+            return;
+        }
+        let round = 0;
+        const isCurrent = () => requestId === artworkRequestSeq && state.currentSong === song;
+        const finish = (url) => resolve(url || null);
+        const startRound = () => {
+            if (!isCurrent()) {
+                finish(null);
+                return;
+            }
+            beginAlbumCoverLoading();
+            let index = 0;
+            const tryNext = () => {
+                if (!isCurrent()) {
+                    finish(null);
+                    return;
+                }
+                if (index >= candidates.length) {
+                    round += 1;
+                    if (round < ARTWORK_RETRY_ROUNDS) {
+                        window.setTimeout(() => {
+                            if (isCurrent()) startRound();
+                            else finish(null);
+                        }, ARTWORK_RETRY_DELAY_MS);
+                    } else {
+                        finish(null);
+                    }
+                    return;
+                }
+                const url = candidates[index++];
+                const img = document.createElement("img");
+                img.alt = "专辑封面";
+                img.referrerPolicy = "no-referrer";
+                let settled = false;
+                let timer = window.setTimeout(() => fail(), ARTWORK_CANDIDATE_TIMEOUT_MS);
+                const cleanup = () => {
+                    if (settled) return false;
+                    settled = true;
+                    window.clearTimeout(timer);
+                    img.onload = null;
+                    img.onerror = null;
+                    return true;
+                };
+                const fail = () => {
+                    if (!cleanup()) return;
+                    img.removeAttribute("src");
+                    tryNext();
+                };
+                img.onload = () => {
+                    if (!cleanup()) return;
+                    if (!isCurrent()) {
+                        finish(null);
+                        return;
+                    }
+                    finish(url);
+                };
+                img.onerror = fail;
+                dom.albumCover.replaceChildren(img);
+                img.src = url;
+            };
+            tryNext();
+        };
+        startRound();
+    });
 }
 
 loadStoredPalettes();
@@ -3277,7 +3398,8 @@ function primeCoverAndPalette(songs, limit = PRIME_COVER_LIMIT) {
         const song = queue[index++];
         let url = "";
         try {
-            url = API.getPicUrl(song);
+            // 与真正切歌时用同一个首选地址，预热过的调色板才能命中缓存键。
+            url = getPreferredArtworkUrl(song);
         } catch (error) {
             return step();
         }
@@ -5823,17 +5945,17 @@ function fixAudioOutputIfNeeded() {
 }
 
 // 修复：更新当前歌曲信息和封面
-function updateCurrentSongInfo(song, options = {}) {
+async function updateCurrentSongInfo(song, options = {}) {
     const { loadArtwork = true, updateBackground = true } = options;
-    
+
     debugLog(`updateCurrentSongInfo 被调用: ${song.name} - ${song.source}, loadArtwork=${loadArtwork}, updateBackground=${updateBackground}`);
-    
+
     // 如果是隐身模式，跳过UI更新
     if (shouldUseStealthMode() && !state.forceUIUpdate) {
         console.log('🔒 隐身模式：跳过UI更新');
-        return Promise.resolve();
+        return;
     }
-    
+
     // 只有在 updateBackground 为 true 时才更新当前歌曲状态
     if (updateBackground) {
         state.currentSong = song;
@@ -5848,176 +5970,116 @@ function updateCurrentSongInfo(song, options = {}) {
 
     cancelDeferredPaletteUpdate();
 
+    // updateBackground=false 只更新状态，不碰封面 DOM / currentArtworkUrl。
+    if (!updateBackground) {
+        return;
+    }
+
     if (!loadArtwork) {
+        artworkRequestSeq += 1;
         if (updateBackground) {
             dom.albumCover.classList.add("loading");
             dom.albumCover.innerHTML = PLACEHOLDER_HTML;
             state.currentArtworkUrl = null;
         }
-        return Promise.resolve();
+        return;
     }
 
-    // 加载封面
-    if (song.pic_id || song.id) {
-        cancelDeferredPaletteUpdate();
-        dom.albumCover.classList.add("loading");
-        let picUrl = API.getPicUrl(song);
-        debugLog(`加载封面: pic_id=${song.pic_id}, source=${song.source}, URL=${picUrl}`);
-        
-        const loadTimeout = 3000;
-        
-        // 优化图片加载，添加超时处理和重试机制
-        const loadImageWithTimeout = (url, timeout) => {
-            return new Promise((resolve, reject) => {
-                const img = new Image();
-                let timeoutId;
-                
-                // 移除crossOrigin属性，避免跨域问题
-                
-                img.onload = () => {
-                    clearTimeout(timeoutId);
-                    resolve(img);
-                };
-                
-                img.onerror = () => {
-                    clearTimeout(timeoutId);
-                    // 直接拒绝，不尝试no-cors模式，因为我们不需要访问图片数据
-                    reject(new Error('Image load failed'));
-                };
-                
-                // 设置超时
-                timeoutId = setTimeout(() => {
-                    img.src = ''; // 取消图片加载
-                    reject(new Error(`Image load timed out after ${timeout}ms`));
-                }, timeout);
-                
-                img.src = url;
-            });
-        };
-        
-        // 尝试加载图片，带重试机制
-        const loadImage = async () => {
-            const maxRetries = 1;
-            let retryCount = 0;
-            
-            while (retryCount < maxRetries) {
-                try {
-                    // 先请求API URL获取JSON对象，提取真正的图片URL
-                    debugLog(`请求封面API: ${picUrl}`);
-                    // 直链直接用；GD 的 types=pic JSON 接口才需要再取一次 .url。
-                    // （以前一律先 fetchJson，遇到 /proxy 直链会把整张图当文本下载一遍再报 JSON 解析失败）
-                    const actualImageUrl = await resolvePicUrlToImageUrl(picUrl);
-
-                    if (!actualImageUrl) {
-                        throw new Error('Invalid pic API response');
-                    }
-
-                    debugLog(`获取到真正的封面URL: ${actualImageUrl}`);
-                    
-                    const preferredImageUrl = preferHttpsUrl(actualImageUrl);
-                    const absoluteImageUrl = toAbsoluteUrl(preferredImageUrl);
-                    
-                    if (state.currentSong === song) {
-                        state.currentArtworkUrl = absoluteImageUrl;
-                        if (typeof window.__SOLARA_UPDATE_MEDIA_METADATA === 'function') {
-                            window.__SOLARA_UPDATE_MEDIA_METADATA();
-                        }
-                    }
-                    
-                    await loadImageWithTimeout(preferredImageUrl, loadTimeout);
-                    
-                    if (state.currentSong === song && updateBackground) {
-                        setAlbumCoverImage(preferredImageUrl);
-                        // 优化：总是立即应用调色板，加快视觉效果
-                        scheduleDeferredPaletteUpdate(preferredImageUrl, { immediate: true });
-                    }
-                    return;
-                } catch (error) {
-                    retryCount++;
-                    debugLog(`封面加载失败，重试 ${retryCount}/${maxRetries}: ${error.message}`);
-
-                    // 最后一次尝试失败
-                    if (retryCount >= maxRetries) {
-                        // 尝试将 picUrl 作为直链图片加载（妖狐API返回的封面直链）
-                        try {
-                            debugLog(`尝试直链加载封面: ${picUrl}`);
-                            await loadImageWithTimeout(picUrl, loadTimeout);
-                            if (state.currentSong === song && updateBackground) {
-                                const httpsUrl = preferHttpsUrl(picUrl);
-                                setAlbumCoverImage(httpsUrl);
-                                scheduleDeferredPaletteUpdate(httpsUrl, { immediate: true });
-                            }
-                            return;
-                        } catch (directErr) {
-                            debugLog(`直链封面加载失败: ${directErr.message}`);
-                        }
-
-                        // 酷我/酷狗：先搜索网易云获取歌曲ID，再拿ID获取封面
-                        if (song.source === "kuwo" || song.source === "kugou") {
-                            try {
-                                const searchUrl = `${API.baseUrl}?types=search&source=netease&name=${encodeURIComponent(song.name)}&count=1`;
-                                debugLog(`[封面] 搜索网易云获取歌曲信息: ${searchUrl}`);
-                                const searchData = await API.fetchJson(searchUrl);
-                                const neteasePicId = Array.isArray(searchData) && searchData.length > 0 && searchData[0].pic_id;
-                                if (neteasePicId) {
-                                    const picUrl = `${API.baseUrl}?types=pic&id=${neteasePicId}&source=netease&size=500`;
-                                    debugLog(`[封面] 通过网易云 pic_id=${neteasePicId} 获取封面: ${picUrl}`);
-                                    const picData = await API.fetchJson(picUrl);
-                                    if (picData && picData.url) {
-                                        const neteaseImageUrl = preferHttpsUrl(picData.url);
-                                        await loadImageWithTimeout(neteaseImageUrl, loadTimeout);
-                                        if (state.currentSong === song && updateBackground) {
-                                            setAlbumCoverImage(neteaseImageUrl);
-                                            scheduleDeferredPaletteUpdate(neteaseImageUrl, { immediate: true });
-                                        }
-                                        return;
-                                    }
-                                } else {
-                                    debugLog(`[封面] 网易云未找到歌曲: ${song.name}`);
-                                }
-                            } catch (neteaseErr) {
-                                debugLog(`[封面] 网易云搜索/获取封面失败: ${neteaseErr.message}`);
-                            }
-                        }
-
-                        // 尝试从本地缓存加载（离线兜底）
-                        try {
-                            const songId = song.id || song.url_id || song.lyric_id;
-                            if (songId) {
-                                const isCached = await AudioCache.isResourceCached(songId, 'cover');
-                                if (isCached) {
-                                    const cachedCoverUrl = AudioCache.getResourceUrl(songId, 'cover');
-                                    debugLog(`[缓存] 从本地缓存加载封面: ${cachedCoverUrl}`);
-                                    await loadImageWithTimeout(cachedCoverUrl, loadTimeout);
-                                    if (state.currentSong === song && updateBackground) {
-                                        setAlbumCoverImage(cachedCoverUrl);
-                                        scheduleDeferredPaletteUpdate(cachedCoverUrl, { immediate: true });
-                                    }
-                                    return;
-                                }
-                            }
-                        } catch (cacheErr) {
-                            debugLog(`缓存封面加载失败: ${cacheErr.message}`);
-                        }
-
-                        if (state.currentSong === song && updateBackground) {
-                            cancelDeferredPaletteUpdate();
-                            showAlbumCoverPlaceholder();
-                        }
-                    }
-                }
-            }
-        };
-        
-        loadImage();
-    } else {
+    if (!(song.pic_id || song.id)) {
+        artworkRequestSeq += 1;
         cancelDeferredPaletteUpdate();
         if (updateBackground) {
             showAlbumCoverPlaceholder();
         }
+        return;
     }
 
-    return Promise.resolve();
+    // 从这一刻起，只有本次请求可以改封面；旧歌晚到的 load/error/超时全部作废。
+    const requestId = ++artworkRequestSeq;
+    cancelDeferredPaletteUpdate();
+    beginAlbumCoverLoading();
+
+    let picUrl = "";
+    let actualImageUrl = null;
+    try {
+        picUrl = API.getPicUrl(song);
+        debugLog(`加载封面: pic_id=${song.pic_id}, source=${song.source}, URL=${picUrl}`);
+        // 直链直接用；GD 的 types=pic JSON 接口才需要再取一次 .url。
+        debugLog(`请求封面API: ${picUrl}`);
+        actualImageUrl = await resolvePicUrlToImageUrl(picUrl);
+    } catch (error) {
+        debugLog(`[封面] 解析封面接口失败: ${error.message}`);
+    }
+    if (requestId !== artworkRequestSeq || state.currentSong !== song) return;
+    if (!actualImageUrl && song.pic_url) actualImageUrl = song.pic_url;
+    if (!actualImageUrl) {
+        debugLog(`[封面] 没有可用的封面地址: ${song.name}`);
+        cancelDeferredPaletteUpdate();
+        showAlbumCoverPlaceholder();
+        return;
+    }
+    debugLog(`获取到真正的封面URL: ${actualImageUrl}`);
+
+    // 酷我优先走可达的 HTTPS 封面域名；其他源保持原顺序，代理仍是回退候选。
+    const proxyUrl = song.pic_url ? picUrl : "";
+    const candidates = buildArtworkCandidateUrls(actualImageUrl, song, proxyUrl);
+    let loadedUrl = await loadArtworkCandidatesIntoDom(song, candidates, requestId);
+    if (requestId !== artworkRequestSeq || state.currentSong !== song) return;
+
+    // 网易同名封面兜底（酷我/酷狗）：主封面全部候选都失败时才多花这一趟请求。
+    if (!loadedUrl && (song.source === "kuwo" || song.source === "kugou")) {
+        try {
+            const searchUrl = `${API.baseUrl}?types=search&source=netease&name=${encodeURIComponent(song.name)}&count=1`;
+            debugLog(`[封面] 搜索网易云获取歌曲信息: ${searchUrl}`);
+            const searchData = await API.fetchJson(searchUrl);
+            if (requestId !== artworkRequestSeq || state.currentSong !== song) return;
+            const neteasePicId = Array.isArray(searchData) && searchData.length > 0 && searchData[0].pic_id;
+            if (neteasePicId) {
+                const fallbackPicUrl = `${API.baseUrl}?types=pic&id=${neteasePicId}&source=netease&size=500`;
+                debugLog(`[封面] 通过网易云 pic_id=${neteasePicId} 获取封面: ${fallbackPicUrl}`);
+                const picData = await API.fetchJson(fallbackPicUrl);
+                if (requestId !== artworkRequestSeq || state.currentSong !== song) return;
+                if (picData && picData.url) {
+                    const neteaseImageUrl = preferHttpsUrl(picData.url);
+                    const neteaseCandidates = buildArtworkCandidateUrls(neteaseImageUrl, null, "");
+                    loadedUrl = await loadArtworkCandidatesIntoDom(song, neteaseCandidates, requestId);
+                }
+            } else {
+                debugLog(`[封面] 网易云未找到歌曲: ${song.name}`);
+            }
+        } catch (neteaseErr) {
+            debugLog(`[封面] 网易云搜索/获取封面失败: ${neteaseErr.message}`);
+        }
+    }
+    if (requestId !== artworkRequestSeq || state.currentSong !== song) return;
+
+    // 离线兜底：本地已缓存的封面
+    if (!loadedUrl) {
+        try {
+            const songId = song.id || song.url_id || song.lyric_id;
+            if (songId) {
+                const isCached = await AudioCache.isResourceCached(songId, "cover");
+                if (requestId !== artworkRequestSeq || state.currentSong !== song) return;
+                if (isCached) {
+                    const cachedCoverUrl = AudioCache.getResourceUrl(songId, "cover");
+                    debugLog(`[缓存] 从本地缓存加载封面: ${cachedCoverUrl}`);
+                    loadedUrl = await loadArtworkCandidatesIntoDom(song, [toAbsoluteUrl(cachedCoverUrl)], requestId);
+                }
+            }
+        } catch (cacheErr) {
+            debugLog(`缓存封面加载失败: ${cacheErr.message}`);
+        }
+    }
+    if (requestId !== artworkRequestSeq || state.currentSong !== song) return;
+
+    if (loadedUrl) {
+        // 图已经在页面的 <img> 里加载完成，这里只提交状态并启动取色，不再换一次节点。
+        commitAlbumCover(loadedUrl);
+        scheduleDeferredPaletteUpdate(loadedUrl, { immediate: true });
+    } else {
+        cancelDeferredPaletteUpdate();
+        showAlbumCoverPlaceholder();
+    }
 }
 
 // 搜索功能 - 修复搜索下拉框显示问题

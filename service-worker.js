@@ -151,7 +151,8 @@ const CACHE_NAMES = {
     //       默认 0.00001（只比原来高一档，不再一步跳 1000 倍）。
     //       面板双击换一档，面板底部显示当前档位 —— 省掉「改数字→部署→等 SW→再测」的来回。
     //       面板同时显示 ctxState / ctxTime / osc / muted / volume，一次看清是哪种无声。
-    shell: 'solara-shell-v70',    // 应用壳（CSS, JS, HTML）
+    // v71: 封面改为页面 <img> 直接加载 + 候选回退；新增封面候选纯函数脚本，必须预缓存。
+    shell: 'solara-shell-v71',    // 应用壳（CSS, JS, HTML）
     // v31: 酷狗取链预算 8s→3.5s、重试 4 圈→2 圈、连续 2 次取不到就提前换源
     // v32: 换源成功后把实际能播的源写回条目（source/id 一起换），下次点它不再先试旧源
     //      （实测 404 的歌要耗满 8s 才换源）+ SW 消息改走 event.ports[0]
@@ -185,6 +186,7 @@ const PRECACHE_URLS = [
     '/favicon.svg',
     '/manifest.json',
     '/css/style.css',
+    '/js/artwork-candidates.js',
     '/js/index.js',
 ];
 
